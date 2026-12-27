@@ -75,7 +75,7 @@ export function timeRangeLabel(start: string, end: string, tz = 'Asia/Tehran'): 
 /** True once the last exhibition day has closed in the venue's time zone. */
 export function eventEnded(c: InvitationConfig, now = Date.now()): boolean {
   if (!c.event.endDate) return false;
-  return now > zonedToUtc(c.event.endDate, (useTimes(c) && c.event.endTime) || '23:59', c.event.timezone);
+  return now > zonedToUtc(c.event.endDate, (timesUsed(c) && c.event.endTime) || '23:59', c.event.timezone);
 }
 
 /** English label such as "23–25 September 2026". */
@@ -125,7 +125,7 @@ const summary = (c: InvitationConfig, lang: Lang) => {
 };
 
 /** Calendar entries use the daily opening hours when known; otherwise an all-day event. */
-const useTimes = (c: InvitationConfig) => hasTimes(c) && isShown(c, 'time');
+const timesUsed = (c: InvitationConfig) => hasTimes(c) && isShown(c, 'time');
 
 const compactDate = (d: string) => d.replace(/-/g, '');
 function nextDay(d: string) {
@@ -143,7 +143,7 @@ function firstDay(c: InvitationConfig) {
 export function googleCalendarUrl(c: InvitationConfig, lang: Lang = 'fa'): string {
   const loc = isShown(c, 'location') ? localize(c, lang).event.location : '';
   const params = new URLSearchParams({ action: 'TEMPLATE', text: summary(c, lang), details: eventDetailsText(c, lang), location: loc, ctz: c.event.timezone });
-  if (useTimes(c)) {
+  if (timesUsed(c)) {
     const { start, end, days } = firstDay(c);
     params.set('dates', `${start}/${end}`);
     if (days > 1) params.set('recur', `RRULE:FREQ=DAILY;COUNT=${days}`);
@@ -177,7 +177,7 @@ function fold(line: string): string {
 
 export function icsContent(c: InvitationConfig, lang: Lang = 'fa'): string {
   let timing: string[];
-  if (useTimes(c)) {
+  if (timesUsed(c)) {
     const { start, end, days } = firstDay(c);
     timing = [`DTSTART:${start}`, `DTEND:${end}`, ...(days > 1 ? [`RRULE:FREQ=DAILY;COUNT=${days}`] : [])];
   } else {

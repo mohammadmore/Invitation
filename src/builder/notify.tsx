@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { BellRing, CircleCheck, Clock, Loader2, RefreshCw, Send, TriangleAlert, XCircle, MinusCircle } from 'lucide-react';
 import { api } from '../lib/api';
 import { route } from '../lib/paths';
-import { DEFAULT_NOTIFY_TEMPLATE, NOTIFY_PLACEHOLDERS, parseNumbers, renderTemplate, type NotifyLogEntry, type NotifySettings } from '../shared/notify';
+import { DEFAULT_NOTIFY_TEMPLATE, NOTIFY_PLACEHOLDERS, parseNumbers, renderTemplate, smsParts, type NotifyLogEntry, type NotifySettings } from '../shared/notify';
+import { LiveConflict, LiveStatus, LoadFailed, useLiveSettings } from './liveSettings';
 import { Field, Section, TextArea, Toggle } from './ui';
 
 const fa = (n: number) => n.toLocaleString('fa-IR');
@@ -20,44 +21,31 @@ const STATUS: Record<NotifyLogEntry['status'], { label: string; cls: string; ico
  * Live settings (saved immediately); the SMS panel itself is configured on the Settings page.
  */
 export default function NotifySection({ recordId, rsvpEnabled, trackingHint }: { recordId: string; rsvpEnabled: boolean; trackingHint: string }) {
-  const [notify, setNotify] = useState<NotifySettings | null>(null);
   const [smsReady, setSmsReady] = useState(false);
   const [format, setFormat] = useState<'local' | 'intl'>('local');
   const [log, setLog] = useState<NotifyLogEntry[]>([]);
-  const [state, setState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [logError, setLogError] = useState('');
   const [testing, setTesting] = useState(false);
-  const lastSaved = useRef('');
 
-  const load = () =>
-    api.notify(recordId).then(r => {
-      lastSaved.current = JSON.stringify(r.notify);
-      setNotify(r.notify);
-      setSmsReady(r.smsReady);
-      setFormat(r.numberFormat);
-      setLog(r.log);
-    });
-  useEffect(() => {
-    load().catch(() => {});
-  }, [recordId]); // eslint-disable-line react-hooks/exhaustive-deps
+  const fetchAll = async () => {
+    const r = await api.notify(recordId);
+    setSmsReady(r.smsReady);
+    setFormat(r.numberFormat);
+    setLog(r.log);
+    setLogError('');
+    return r;
+  };
+  const live = useLiveSettings<NotifySettings>({
+    load: async () => {
+      const r = await fetchAll();
+      return { value: r.notify, rev: r.rev };
+    },
+    save: (n, rev, force) => api.saveNotify(recordId, n, rev, force),
+  });
+  const notify = live.value;
 
-  useEffect(() => {
-    if (!notify || JSON.stringify(notify) === lastSaved.current) return;
-    setState('saving');
-    const t = window.setTimeout(() => {
-      const json = JSON.stringify(notify);
-      api
-        .saveNotify(recordId, notify)
-        .then(() => {
-          lastSaved.current = json;
-          setState('saved');
-        })
-        .catch(() => setState('error'));
-    }, 700);
-    return () => window.clearTimeout(t);
-  }, [notify, recordId]);
-
-  if (!notify) return null;
-  const set = (patch: Partial<NotifySettings>) => setNotify(n => (n ? { ...n, ...patch } : n));
+  if (!notify) return live.loadError ? <LoadFailed message={`اعلان پیامکی بارگذاری نشد: ${live.loadError}`} onRetry={live.reload} /> : null;
+  const set = (patch: Partial<NotifySettings>) => live.update(n => ({ ...n, ...patch }));
   const extra = parseNumbers(notify.extraNumbers, format);
   const preview = renderTemplate(notify.template, {
     guest: 'دکتر احمدی',
@@ -70,18 +58,15 @@ export default function NotifySection({ recordId, rsvpEnabled, trackingHint }: {
     rep: 'علی رضایی',
     source: 'علی — پیامک (پیامک)',
   });
-  const smsParts = Math.max(1, Math.ceil(preview.length / 67));
+  const parts = smsParts(preview);
 
   return (
     <Section title="اعلان پیامکی اعلام حضور" description="به محض اینکه مهمانی اعلام حضور کند، پیامک برای کارشناس او و/یا شماره‌های تعیین‌شده ارسال می‌شود تا همان روز پیگیری شود.">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Toggle checked={notify.enabled} onChange={enabled => set({ enabled })} label="ارسال اعلان پیامکی فعال باشد" />
-        <span className="text-[11px] font-bold">
-          {state === 'saving' && <span className="text-slate-500">در حال ذخیره…</span>}
-          {state === 'saved' && <span className="text-emerald-600">ذخیره شد — بلافاصله اعمال می‌شود</span>}
-          {state === 'error' && <span className="text-rose-600">ذخیره نشد</span>}
-        </span>
+        <LiveStatus live={live} />
       </div>
+      <LiveConflict live={live} />
 
       {notify.enabled && (
         <>
@@ -132,7 +117,7 @@ export default function NotifySection({ recordId, rsvpEnabled, trackingHint }: {
             </div>
           </Field>
           <div className="rounded-2xl bg-slate-50 p-3">
-            <p className="text-[11px] font-bold text-slate-500 mb-1">نمونه پیامک ({fa(preview.length)} کاراکتر، حدود {fa(smsParts)} پیامک):</p>
+            <p className="text-[11px] font-bold text-slate-500 mb-1">نمونه پیامک ({fa(preview.length)} کاراکتر، حدود {fa(parts)} پیامک):</p>
             <p className="text-sm whitespace-pre-line leading-relaxed">{preview}</p>
           </div>
 
@@ -142,10 +127,12 @@ export default function NotifySection({ recordId, rsvpEnabled, trackingHint }: {
               disabled={testing}
               onClick={async () => {
                 setTesting(true);
+                setLogError('');
                 try {
-                  await api.saveNotify(recordId, notify);
-                  lastSaved.current = JSON.stringify(notify);
-                  setLog((await api.testNotify(recordId)).log);
+                  // (a failed save is reported next to the switch above)
+                  if (await live.flush()) setLog((await api.testNotify(recordId)).log);
+                } catch (e) {
+                  setLogError(`اعلان آزمایشی ارسال نشد: ${(e as Error).message}`);
                 } finally {
                   setTesting(false);
                 }
@@ -165,10 +152,15 @@ export default function NotifySection({ recordId, rsvpEnabled, trackingHint }: {
             <p className="text-xs font-black text-slate-600 flex items-center gap-1.5">
               <BellRing className="w-4 h-4" /> گزارش ارسال‌ها
             </p>
-            <button type="button" onClick={() => load()} className="p-1 rounded-lg hover:bg-slate-100" aria-label="به‌روزرسانی">
+            <button type="button" onClick={() => fetchAll().catch(e => setLogError((e as Error).message))} className="p-1 rounded-lg hover:bg-slate-100" aria-label="به‌روزرسانی">
               <RefreshCw className="w-3.5 h-3.5" />
             </button>
           </div>
+          {logError && (
+            <p role="alert" className="text-xs font-bold text-rose-600">
+              {logError}
+            </p>
+          )}
           {log.length === 0 && <p className="text-xs text-slate-400">هنوز اعلانی ارسال نشده است.</p>}
           <ul className="space-y-1.5 max-h-72 overflow-y-auto">
             {log.slice(0, 30).map(e => {

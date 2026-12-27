@@ -3,6 +3,7 @@ import InvitationView from '../invitation/InvitationView';
 import { api, ApiError, trackEvent } from '../lib/api';
 import { asset, inviteUrl, ticketUrl } from '../lib/paths';
 import { hideSplash } from '../lib/splash';
+import { local } from '../lib/storage';
 import { CUSTOM_FONT, type InvitationConfig } from '../shared/invitation';
 import { statKey, type PublicLinkInfo, type PublicTracking } from '../shared/tracking';
 
@@ -26,21 +27,6 @@ const utmParam = [params.get('utm_source'), params.get('utm_campaign')]
   .map(v => v!.replace(/[\u0000-\u001f<>]/g, '').slice(0, 40))
   .join(' / ');
 
-function storageGet(key: string) {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-function storageSet(key: string, value: string) {
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    /* private mode */
-  }
-}
-
 /**
  * Multi-link attribution. Each visit has a stats key (link code, "_" for the main link,
  * "+ref" when it came from a link a guest shared). The key credited for an RSVP is the
@@ -50,15 +36,16 @@ function resolveTracking(slug: string, tracking: PublicTracking, link: PublicLin
   if (!tracking.enabled) return { current: '', credited: '', utm: '' };
   const current = statKey(link?.code ?? '', viaShare && tracking.referral);
   const attrKey = `attr:${slug}`;
-  const stored = storageGet(attrKey);
-  if (!stored || (tracking.attribution === 'last' && !current.startsWith('_'))) storageSet(attrKey, current);
+  const stored = local.get(attrKey);
+  if (!stored || (tracking.attribution === 'last' && !current.startsWith('_'))) local.set(attrKey, current);
   const utm = tracking.utm ? utmParam : '';
-  if (utm && !storageGet(`utm:${slug}`)) storageSet(`utm:${slug}`, utm);
-  return { current, credited: storageGet(attrKey) || current, utm: utm || storageGet(`utm:${slug}`) || '' };
+  if (utm && !local.get(`utm:${slug}`)) local.set(`utm:${slug}`, utm);
+  return { current, credited: local.get(attrKey) || current, utm: utm || local.get(`utm:${slug}`) || '' };
 }
 
 export default function ViewerPage({ slug, code = '' }: { slug: string; code?: string }) {
   const [config, setConfig] = useState<InvitationConfig | null>(null);
+  const [ended, setEnded] = useState<boolean | undefined>();
   const [link, setLink] = useState<PublicLinkInfo | null>(null);
   const [tracking, setTracking] = useState<PublicTracking | null>(null);
   const [error, setError] = useState<'notfound' | 'network' | null>(null);
@@ -70,12 +57,12 @@ export default function ViewerPage({ slug, code = '' }: { slug: string; code?: s
     setDims(d);
     const send = (type: string) => trackEvent(config.slug, type, { link: d.current, utm: d.utm });
     send('view');
-    if (!storageGet(`seen:${config.slug}`)) {
-      storageSet(`seen:${config.slug}`, '1');
+    if (!local.get(`seen:${config.slug}`)) {
+      local.set(`seen:${config.slug}`, '1');
       trackEvent(config.slug, 'unique'); // overall unique visitors
     }
-    if (d.current && !storageGet(`seen:${config.slug}:${d.current}`)) {
-      storageSet(`seen:${config.slug}:${d.current}`, '1');
+    if (d.current && !local.get(`seen:${config.slug}:${d.current}`)) {
+      local.set(`seen:${config.slug}:${d.current}`, '1');
       send('linkUnique'); // unique visitors of this particular link
     }
     if (guestName) send('personal');
@@ -87,6 +74,7 @@ export default function ViewerPage({ slug, code = '' }: { slug: string; code?: s
       .then(r => {
         setLink(r.link);
         setTracking(r.tracking);
+        setEnded(r.ended);
         setConfig(r.config);
         // A deactivated/unknown link shows the main invitation; keep the address bar honest.
         if (code && !r.link) history.replaceState(null, '', window.location.pathname.replace(/\/[^/]+\/?$/, '') + window.location.search);
@@ -95,7 +83,7 @@ export default function ViewerPage({ slug, code = '' }: { slug: string; code?: s
         setError(e instanceof ApiError && e.status === 404 ? 'notfound' : 'network');
         hideSplash();
       });
-  }, [slug]);
+  }, [slug, code]);
 
   useEffect(() => {
     if (!config) return;
@@ -138,6 +126,7 @@ export default function ViewerPage({ slug, code = '' }: { slug: string; code?: s
   return (
     <InvitationView
       config={config}
+      ended={ended}
       shareUrl={shareUrl}
       guestName={guestName}
       initialLang={initialLang}

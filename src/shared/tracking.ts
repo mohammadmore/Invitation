@@ -6,6 +6,7 @@
 // or changing a rep's phone number takes effect immediately, without re-publishing.
 
 import { normalizePhone, safeAsset, type ContactInfo } from './invitation';
+import { isRealDate } from './text';
 
 export interface Rep {
   id: string;
@@ -42,7 +43,33 @@ export interface TrackedLink {
   repId: string;
   active: boolean;
   createdAt: string;
+  /**
+   * Who the link belonged to over time (first day, YYYY-MM-DD; '' = from the start). Kept by the
+   * server when a link moves to another rep, so earlier visits stay with the earlier rep.
+   */
+  owners?: { repId: string; from: string }[];
 }
+
+/** Largest number of reps / links per invitation. */
+export const MAX_REPS = 200;
+export const MAX_LINKS = 2000;
+
+/** Object keys with a special meaning in JavaScript: never used as a link code or counter name. */
+export const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** Day (YYYY-MM-DD) a visit is counted on: always Tehran time, on the server and in the reports. */
+export const tehranDay = (at = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tehran' }).format(at);
+
+/** The rep a link belonged to on the given day. */
+export function repOfLinkOn(link: Pick<TrackedLink, 'repId' | 'owners'>, day: string): string {
+  if (!link.owners?.length) return link.repId;
+  let rep = link.owners[0].repId;
+  for (const o of link.owners) if (day >= o.from) rep = o.repId;
+  return rep;
+}
+
+/** Whether the link ever belonged to the rep. */
+export const everOwnedBy = (link: Pick<TrackedLink, 'repId' | 'owners'>, repId: string) => link.repId === repId || !!link.owners?.some(o => o.repId === repId);
 
 export interface TrackingSettings {
   /** Master switch: several links + per-link analytics. Off = single invitation link. */
@@ -136,7 +163,7 @@ export function sanitizeTracking(input: any): Tracking {
   };
   const reps: Rep[] = [];
   const repIds = new Set<string>();
-  for (const r of Array.isArray(input?.reps) ? input.reps.slice(0, 200) : []) {
+  for (const r of Array.isArray(input?.reps) ? input.reps.slice(0, MAX_REPS) : []) {
     const id = str(r?.id, 24);
     if (!/^[a-z0-9]{4,24}$/.test(id) || repIds.has(id)) continue;
     repIds.add(id);
@@ -154,9 +181,9 @@ export function sanitizeTracking(input: any): Tracking {
   const links: TrackedLink[] = [];
   const codes = new Set<string>();
   const channelIds = new Set<string>(CHANNELS.map(c => c.id));
-  for (const l of Array.isArray(input?.links) ? input.links.slice(0, 2000) : []) {
+  for (const l of Array.isArray(input?.links) ? input.links.slice(0, MAX_LINKS) : []) {
     const code = str(l?.code, 24).toLowerCase();
-    if (!CODE_RE.test(code) || codes.has(code)) continue;
+    if (!CODE_RE.test(code) || UNSAFE_KEYS.has(code) || codes.has(code)) continue;
     codes.add(code);
     links.push({
       code,
@@ -165,6 +192,9 @@ export function sanitizeTracking(input: any): Tracking {
       repId: repIds.has(l.repId) ? l.repId : '',
       active: l.active !== false,
       createdAt: typeof l.createdAt === 'string' ? l.createdAt.slice(0, 40) : new Date().toISOString(),
+      ...(Array.isArray(l.owners) && l.owners.length > 1
+        ? { owners: l.owners.slice(-50).map((o: any) => ({ repId: str(o?.repId, 24), from: isRealDate(o?.from) ? o.from : '' })) }
+        : {}),
     });
   }
   return { settings, reps, links };
@@ -206,3 +236,20 @@ export const hasRepPhone = (rep: Pick<Rep, 'phone' | 'whatsapp'>) => !!(normaliz
  * when the visit came from a link a guest shared.
  */
 export const statKey = (code: string, referral: boolean) => `${code || '_'}${referral ? '+ref' : ''}`;
+
+/** Record a change of rep on links that already existed (called by the server when saving). */
+export function withLinkOwners(next: Tracking, previous: Tracking, today: string): Tracking {
+  const old = new Map(previous.links.map(l => [l.code, l]));
+  return {
+    ...next,
+    links: next.links.map(({ owners: _client, ...l }) => {
+      const before = old.get(l.code);
+      if (!before) return l;
+      const owners = before.owners ?? [{ repId: before.repId, from: '' }];
+      if (before.repId === l.repId) return before.owners ? { ...l, owners } : l;
+      // Several changes on one day: only the last one counts for that day.
+      const kept = owners.filter((o, i) => i === 0 || o.from !== today);
+      return { ...l, owners: [...kept, { repId: l.repId, from: today }] };
+    }),
+  };
+}

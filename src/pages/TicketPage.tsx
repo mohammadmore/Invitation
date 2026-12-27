@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { CircleCheck, MapPin, Calendar, Building, Users } from 'lucide-react';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 import { asset } from '../lib/paths';
 import { hideSplash } from '../lib/splash';
+import { local } from '../lib/storage';
 import { themeColors } from '../shared/color';
 import type { TicketInfo } from '../shared/checkin';
 
@@ -10,7 +11,7 @@ import type { TicketInfo } from '../shared/checkin';
 export default function TicketPage({ slug, code }: { slug: string; code: string }) {
   const [t, setT] = useState<TicketInfo | null>(null);
   const [qr, setQr] = useState('');
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<'notfound' | 'network' | null>(null);
 
   useEffect(() => {
     document.title = 'بلیت ورود به غرفه';
@@ -18,32 +19,46 @@ export default function TicketPage({ slug, code }: { slug: string; code: string 
     api
       .ticket(slug, code)
       .catch(e => {
+        // Deleted by the organiser: an old copy must not look like a valid ticket.
+        if (e instanceof ApiError && e.status === 404) {
+          local.remove(key);
+          // …and the guest may confirm again on the invitation page.
+          if (local.get(`ticket:${slug}`) === code) [`ticket:${slug}`, `rsvp-done:${slug}`].forEach(k => local.remove(k));
+        }
         // Offline at the booth: show the copy saved the last time this ticket was opened.
-        const saved = localStorage.getItem(key);
-        if (saved) return JSON.parse(saved) as TicketInfo;
+        const saved = local.json<TicketInfo>(key);
+        if (saved) return saved;
         throw e;
       })
       .then(info => {
-        try {
-          localStorage.setItem(key, JSON.stringify(info));
-        } catch {
-          /* ignore */
-        }
+        local.set(key, JSON.stringify(info));
         setT(info);
         document.title = `بلیت ${info.company} — ${info.event}`;
         document.body.style.backgroundColor = info.theme.background;
-        return import('qrcode').then(QR => QR.toDataURL(window.location.href.split('#')[0].split('?')[0], { width: 560, margin: 1, errorCorrectionLevel: 'M' }));
+        return import('qrcode').then(QR => QR.toDataURL(window.location.href.split('#')[0].split('?')[0], { width: 560, margin: 1, errorCorrectionLevel: 'M' })).catch(() => ''); // (the readable code is enough without it)
       })
       .then(d => d && setQr(d))
-      .catch(() => setError(true))
+      .catch(e => setError(e instanceof ApiError && e.status === 404 ? 'notfound' : 'network'))
       .finally(hideSplash);
   }, [slug, code]);
 
   if (error) {
     return (
       <div className="min-h-[100dvh] flex flex-col items-center justify-center gap-2 bg-slate-900 text-white p-6 text-center">
-        <p className="text-2xl font-black">بلیت پیدا نشد</p>
-        <p className="text-slate-400 text-sm">لینک را بررسی کنید.</p>
+        {error === 'notfound' ? (
+          <>
+            <p className="text-2xl font-black">بلیت پیدا نشد</p>
+            <p className="text-slate-400 text-sm">لینک را بررسی کنید؛ ممکن است این بلیت لغو شده باشد.</p>
+          </>
+        ) : (
+          <>
+            <p className="text-2xl font-black">ارتباط برقرار نشد</p>
+            <p className="text-slate-400 text-sm">بلیت شما سر جای خودش است؛ اتصال اینترنت را بررسی کنید.</p>
+            <button onClick={() => window.location.reload()} className="mt-2 rounded-xl bg-white text-slate-900 font-bold px-5 py-2.5">
+              تلاش دوباره
+            </button>
+          </>
+        )}
       </div>
     );
   }

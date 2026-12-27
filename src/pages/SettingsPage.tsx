@@ -1,40 +1,53 @@
 import type React from 'react';
 import { useEffect, useState } from 'react';
 import { CircleCheck, Home, Loader2, Lock, MessageSquareText, Save, Send, TriangleAlert } from 'lucide-react';
-import { api, getAdminPassword, setAdminPassword, type Health } from '../lib/api';
+import { api, ApiError, getAdminPassword, setAdminPassword, type Health, type SettingsView } from '../lib/api';
 import { route } from '../lib/paths';
 import { hideSplash } from '../lib/splash';
 import { ColorModeToggle, useAdminTheme } from '../lib/adminTheme';
-import { SMS_PROVIDERS, type SmsSettings } from '../shared/notify';
+import { SECRET_MASK, SMS_PROVIDERS, type SecretField, type SmsSettings } from '../shared/notify';
+import { LoadFailed } from '../builder/liveSettings';
 import { Field, Section, TextArea, TextInput, Toggle } from '../builder/ui';
 
 /** System settings (admin): SMS panel used for attendance notifications. Nothing is hard-coded. */
 export default function SettingsPage() {
   useAdminTheme(null);
   const [sms, setSms] = useState<SmsSettings | null>(null);
-  const [sentToday, setSentToday] = useState(0);
-  const [state, setState] = useState<'loading' | 'locked' | 'ready'>('loading');
+  /** As stored on the server (secrets masked) */
+  const [saved, setSaved] = useState<SettingsView | null>(null);
+  /** Stored secrets the admin chose to delete with the next save */
+  const [clear, setClear] = useState<SecretField[]>([]);
+  const [loadError, setLoadError] = useState('');
+  const [state, setState] = useState<'loading' | 'locked' | 'error' | 'ready'>('loading');
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [testTo, setTestTo] = useState('');
   const [testResult, setTestResult] = useState<{ ok: boolean; detail: string } | null>(null);
   const [testing, setTesting] = useState(false);
 
+  const adopt = (r: SettingsView) => {
+    setSaved(r);
+    setSms(r.sms);
+    setClear([]);
+  };
   const load = () =>
     api
       .settings()
       .then(r => {
-        setSms(r.sms);
-        setSentToday(r.sentToday);
+        adopt(r);
         setState('ready');
       })
-      .catch(() => setState('locked'));
+      .catch(e => {
+        const denied = e instanceof ApiError && (e.status === 401 || e.status === 403);
+        setLoadError((e as Error).message);
+        setState(denied ? 'locked' : 'error');
+      });
 
   useEffect(() => {
     hideSplash();
     document.title = 'تنظیمات سامانه';
     load();
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (state === 'loading') {
     return (
@@ -44,18 +57,45 @@ export default function SettingsPage() {
     );
   }
   if (state === 'locked') return <Login onDone={load} />;
-  if (!sms) return null;
+  if (state === 'error') {
+    return (
+      <div className="min-h-[100dvh] flex items-center justify-center admin-bg p-6">
+        <LoadFailed message={loadError} onRetry={() => (setState('loading'), load())} />
+      </div>
+    );
+  }
+  if (!sms || !saved) return null;
 
   const provider = SMS_PROVIDERS.find(p => p.id === sms.provider)!;
   const set = (patch: Partial<SmsSettings>) => setSms(s => (s ? { ...s, ...patch } : s));
+  /** Panel the stored key/password belong to; another panel needs its own. */
+  const keysOf = saved.sms.secretsOf ?? saved.sms.provider;
+  const chooseProvider = (provider: SmsSettings['provider']) => {
+    const other = provider !== 'none' && keysOf !== 'none' && provider !== keysOf;
+    setClear([]);
+    set({ provider, apiKey: other ? '' : saved.sms.apiKey, password: other ? '' : saved.sms.password });
+  };
+  /** "Delete the stored value" button for a secret */
+  const forget = (field: SecretField, value: string, empty: Partial<SmsSettings>) =>
+    value.includes(SECRET_MASK) && !clear.includes(field) ? (
+      <button
+        type="button"
+        onClick={() => {
+          setClear(c => [...c, field]);
+          set(empty);
+        }}
+        className="text-[11px] font-bold text-rose-600"
+      >
+        پاک کردن مقدار ذخیره‌شده
+      </button>
+    ) : undefined;
   const setCustom = (patch: Partial<SmsSettings['custom']>) => setSms(s => (s ? { ...s, custom: { ...s.custom, ...patch } } : s));
 
   async function save() {
     setSaving(true);
     setMsg(null);
     try {
-      const r = await api.saveSettings(sms!);
-      setSms(r.sms);
+      adopt(await api.saveSettings(sms!, clear));
       setMsg({ ok: true, text: 'تنظیمات ذخیره شد.' });
     } catch (e) {
       setMsg({ ok: false, text: (e as Error).message });
@@ -68,9 +108,10 @@ export default function SettingsPage() {
     setTesting(true);
     setTestResult(null);
     try {
-      await api.saveSettings(sms!);
+      adopt(await api.saveSettings(sms!, clear));
       const r = await api.testSms(testTo, 'پیام آزمایشی سامانه دعوتنامه نمایشگاه ✔');
-      setTestResult({ ok: r.ok, detail: r.detail || (r.ok ? 'ارسال شد' : `HTTP ${r.status}`) });
+      setTestResult({ ok: r.ok, detail: r.detail || (r.ok ? '' : `HTTP ${r.status}`) });
+      if (r.ok) setSaved(s => s && { ...s, sentToday: s.sentToday + 1 });
     } catch (e) {
       setTestResult({ ok: false, detail: (e as Error).message });
     } finally {
@@ -95,8 +136,13 @@ export default function SettingsPage() {
           title="پنل پیامک"
           description="برای ارسال اعلان «اعلام حضور» به کارشناس‌ها و مدیران. اطلاعات فقط روی سرور ذخیره می‌شود و کلیدها هرگز کامل نمایش داده نمی‌شوند؛ برای تغییر، مقدار جدید را وارد کنید."
         >
+          {saved.damaged && (
+            <p role="alert" className="text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-xl p-3">
+              فایل تنظیمات روی سرور آسیب دیده است. مقدارهای زیر را بررسی و دوباره ذخیره کنید؛ فایل آسیب‌دیده کنار گذاشته می‌شود و پاک نمی‌شود.
+            </p>
+          )}
           <Field label="سرویس‌دهنده">
-            <select value={sms.provider} onChange={e => set({ provider: e.target.value as SmsSettings['provider'] })} className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5">
+            <select value={sms.provider} onChange={e => chooseProvider(e.target.value as SmsSettings['provider'])} className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5">
               {SMS_PROVIDERS.map(p => (
                 <option key={p.id} value={p.id}>
                   {p.label}
@@ -107,7 +153,7 @@ export default function SettingsPage() {
           {provider.help && <p className="text-xs text-slate-500 leading-relaxed">{provider.help}</p>}
 
           {provider.fields.includes('apiKey') && (
-            <Field label="کلید API">
+            <Field label="کلید API" action={forget('apiKey', sms.apiKey, { apiKey: '' })} hint={clear.includes('apiKey') ? 'با ذخیره، کلید قبلی پاک می‌شود.' : undefined}>
               <TextInput ltr value={sms.apiKey} onChange={e => set({ apiKey: e.target.value })} placeholder="API Key" autoComplete="off" />
             </Field>
           )}
@@ -117,7 +163,7 @@ export default function SettingsPage() {
             </Field>
           )}
           {provider.fields.includes('password') && (
-            <Field label="رمز عبور / کلید وب‌سرویس">
+            <Field label="رمز عبور / کلید وب‌سرویس" action={forget('password', sms.password, { password: '' })} hint={clear.includes('password') ? 'با ذخیره، رمز قبلی پاک می‌شود.' : undefined}>
               <TextInput ltr type="password" value={sms.password} onChange={e => set({ password: e.target.value })} autoComplete="new-password" />
             </Field>
           )}
@@ -139,7 +185,7 @@ export default function SettingsPage() {
                 </select>
                 <TextInput ltr value={sms.custom.url} onChange={e => setCustom({ url: e.target.value })} placeholder="https://api.panel.ir/send?to={to}&text={message}" />
               </div>
-              <Field label="هدرها (هر خط: Name: value)" hint="مثلاً Authorization: Bearer … — ذخیره‌شده‌ها نمایش داده نمی‌شوند؛ برای تغییر، مقدار کامل جدید را وارد کنید.">
+              <Field label="هدرها (هر خط: Name: value)" action={forget('headers', sms.custom.headers, { custom: { ...sms.custom, headers: '' } })} hint="مثلاً Authorization: Bearer … — ذخیره‌شده‌ها نمایش داده نمی‌شوند؛ برای تغییر، مقدار کامل جدید را وارد کنید.">
                 <TextArea dir="ltr" className="text-left font-mono text-xs" rows={3} value={sms.custom.headers} onChange={e => setCustom({ headers: e.target.value })} />
               </Field>
               {sms.custom.method === 'POST' && (
@@ -174,8 +220,8 @@ export default function SettingsPage() {
                   <option value="intl">989121234567</option>
                 </select>
               </Field>
-              <Field label="سقف ارسال روزانه" hint={`امروز: ${sentToday.toLocaleString('fa-IR')} پیامک`}>
-                <TextInput ltr type="number" min={1} value={sms.dailyLimit} onChange={e => set({ dailyLimit: Number(e.target.value) })} />
+              <Field label="سقف ارسال روزانه" hint={`امروز: ${saved.sentToday.toLocaleString('fa-IR')} پیامک`}>
+                <TextInput ltr type="number" min={1} value={sms.dailyLimit || ''} onChange={e => set({ dailyLimit: Number(e.target.value) })} />
               </Field>
             </div>
           )}
@@ -222,10 +268,15 @@ function Login({ onDone }: { onDone: () => void }) {
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setAdminPassword(password);
-    const r = await api.auth().catch(() => ({ admin: false }));
-    if (r.admin) return onDone();
+    setError('');
+    try {
+      const r = await api.auth();
+      if (r.admin) return onDone();
+      setError('رمز نادرست است');
+    } catch (err) {
+      setError((err as Error).message); // no connection, too many attempts, …
+    }
     setAdminPassword('');
-    setError('رمز نادرست است');
   }
   return (
     <div className="min-h-[100dvh] flex items-center justify-center admin-bg p-6">
@@ -245,20 +296,32 @@ function Login({ onDone }: { onDone: () => void }) {
 /** Green/amber checklist of the installation, so the setup can be confirmed without technical knowledge. */
 function InstallHealth() {
   const [h, setH] = useState<Health | null>(null);
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    api.health().then(setH).catch(() => setFailed(true));
-  }, []);
-  if (failed) return null;
+  const [failed, setFailed] = useState('');
+  const load = () => {
+    setFailed('');
+    api
+      .health()
+      .then(setH)
+      .catch(e => setFailed((e as Error).message));
+  };
+  useEffect(load, []);
+  if (failed) return <LoadFailed message={`وضعیت نصب بررسی نشد: ${failed}`} onRetry={load} />;
   if (!h) return null;
   const here = `${window.location.origin}${h.basePath}`;
   const rows: { ok: boolean; optional?: boolean; title: string; detail: string }[] = [
     { ok: window.location.protocol === 'https:', title: 'اتصال امن (https)', detail: window.location.protocol === 'https:' ? 'برقرار است.' : 'سایت با http باز شده است. در cPanel گواهی SSL را فعال کنید (SSL/TLS Status → Run AutoSSL). بدون https دوربین ثبت حضور و حالت آفلاین کار نمی‌کنند.' },
-    { ok: h.nodeOk, title: 'نسخه Node.js', detail: h.nodeOk ? `نسخه ${h.node}` : `نسخه ${h.node} قدیمی است؛ در Setup Node.js App نسخه ۱۸ یا بالاتر را انتخاب کنید.` },
+    { ok: h.nodeOk, title: 'نسخه Node.js', detail: h.nodeOk ? `نسخه ${h.node}` : `نسخه ${h.node} قدیمی است؛ در Setup Node.js App نسخه ۲۰ یا بالاتر را انتخاب کنید (نسخه‌های قبلی دیگر به‌روزرسانی امنیتی نمی‌گیرند).` },
     { ok: h.dataWritable, title: 'پوشه اطلاعات قابل نوشتن است', detail: h.dataWritable ? h.dataDir : `برنامه نمی‌تواند در ${h.dataDir} بنویسد. مسیر DATA_DIR را بررسی کنید.` },
     { ok: h.dataOutsideApp && h.dataNotPublic, title: 'پوشه اطلاعات جای امنی است', detail: !h.dataOutsideApp ? 'پوشه اطلاعات داخل پوشه برنامه است و با به‌روزرسانی پاک می‌شود. DATA_DIR را بیرون از پوشه برنامه بگذارید.' : !h.dataNotPublic ? 'پوشه اطلاعات داخل public_html است و ممکن است از اینترنت قابل دیدن باشد. آن را بیرون از public_html بگذارید.' : 'بیرون از پوشه برنامه و public_html.' },
     { ok: h.ipOk, title: 'تشخیص IP بازدیدکننده', detail: h.ipOk ? `IP شما از دید سرور: ${h.ip}` : `سرور IP واقعی بازدیدکننده‌ها را نمی‌بیند (${h.ip}). محدودیت‌های امنیتی بین همه مشترک می‌شود؛ به پشتیبانی هاست بگویید هدر X-Forwarded-For را به برنامه Node.js بفرستد.` },
     { ok: !!h.publicUrl && h.publicUrl === here, title: 'آدرس عمومی (PUBLIC_URL)', detail: !h.publicUrl ? `تنظیم نشده است؛ مقدار ${here} را وارد کنید.` : h.publicUrl === here ? h.publicUrl : `${h.publicUrl} با آدرس فعلی (${here}) یکی نیست؛ پیش‌نمایش لینک‌ها در تلگرام/واتس‌اپ اشتباه می‌شود.` },
+    {
+      ok: !h.damaged.length,
+      title: 'سلامت فایل‌های اطلاعات',
+      detail: !h.damaged.length
+        ? 'فایل آسیب‌دیده‌ای دیده نشده است.'
+        : h.damaged.map(d => `${d.file}: ${d.recovered ? 'آسیب دیده؛ نسخه قبلی آن استفاده می‌شود' : 'آسیب دیده و باید از پشتیبان هاست برگردانده شود'}`).join(' — '),
+    },
     { ok: h.passwordStrong, title: 'رمز مدیر قوی است', detail: h.passwordStrong ? 'حداقل ۱۰ حرف.' : 'رمز مدیر کوتاه است؛ دست‌کم ۱۰ حرف شامل عدد و حروف انتخاب کنید.' },
     { ok: h.ffmpeg, optional: true, title: 'پردازش ویدئو (ffmpeg) — اختیاری', detail: h.ffmpeg ? 'فعال است.' : 'روی این هاست نصب نیست؛ فقط ویدئوی MP4 و WebM پذیرفته می‌شود. مشکلی نیست.' },
     { ok: h.sms, optional: true, title: 'پنل پیامک — اختیاری', detail: h.sms ? 'تنظیم شده است.' : 'تنظیم نشده؛ اگر اعلان پیامکی می‌خواهید، پایین همین صفحه وارد کنید.' },

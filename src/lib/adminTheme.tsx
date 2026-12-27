@@ -3,6 +3,7 @@ import { useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
 import { Monitor, Moon, Sun } from 'lucide-react';
 import { adminPalette } from '../shared/color';
+import { local } from './storage';
 
 // ---------------------------------------------------------------- light / dark preference
 
@@ -14,21 +15,13 @@ const listeners = new Set<() => void>();
 const media = typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
 
 function readPref(): ModePref {
-  try {
-    const v = localStorage.getItem(KEY);
-    return v === 'light' || v === 'dark' ? v : 'system';
-  } catch {
-    return 'system';
-  }
+  const v = local.get(KEY);
+  return v === 'light' || v === 'dark' ? v : 'system';
 }
 
 export function setModePref(p: ModePref) {
-  try {
-    if (p === 'system') localStorage.removeItem(KEY);
-    else localStorage.setItem(KEY, p);
-  } catch {
-    /* private mode: still applies for this page */
-  }
+  if (p === 'system') local.remove(KEY);
+  else local.set(KEY, p);
   fade(() => {
     current = p;
     notify();

@@ -25,14 +25,17 @@ import {
 } from 'lucide-react';
 import InvitationView from '../invitation/InvitationView';
 import { api, ApiError, editUrl, getAdminPassword, getMyInvitations, inviteUrl, saveMyInvitation, serverMeta, setAdminPassword, setEditAuth, updateMyInvitation, type Feedback, type RecordStatus, type RecordView } from '../lib/api';
+import { decodeSafe, useCopy, useDialog } from '../lib/browser';
 import { previewUrl, route } from '../lib/paths';
 import { hideSplash } from '../lib/splash';
+import { local, session } from '../lib/storage';
 import { ColorModeToggle, useAdminTheme } from '../lib/adminTheme';
 import { blankInvitation, ITEMS, sanitizeInvitation, STEP, validateForPublish, type CopyMode, type InvitationConfig, type Issue } from '../shared/invitation';
 import { ensureContrast } from '../shared/color';
 import { BasicsStep, BrandStep, EnglishStep, EventStep, GuestsStep, MediaStep, TextsStep, type SlugState, type Update } from '../builder/steps';
 import { ConflictModal, DuplicateModal, FeedbackSection, HistoryModal, PersonalLinks, RsvpList } from '../builder/panels';
 import LinksStep from '../builder/links';
+import { LoadFailed } from '../builder/liveSettings';
 import NotifySection from '../builder/notify';
 import CheckinSection from '../builder/checkin';
 import Dashboard from '../builder/dashboard';
@@ -57,13 +60,8 @@ const STEPS = [
 ] as const;
 
 function loadLocalDraft(): InvitationConfig {
-  try {
-    const raw = localStorage.getItem(LOCAL_DRAFT_KEY);
-    if (raw) return sanitizeInvitation(JSON.parse(raw));
-  } catch {
-    /* ignore */
-  }
-  return blankInvitation();
+  const draft = local.json<unknown>(LOCAL_DRAFT_KEY);
+  return draft ? sanitizeInvitation(draft) : blankInvitation();
 }
 
 type LoadState = 'loading' | 'ready' | 'notfound' | 'locked' | 'error';
@@ -94,7 +92,17 @@ const infoFrom = (r: RecordView, editToken?: string): RecordInfo => ({
 const STATUS_LABEL: Record<RecordStatus, string> = { draft: 'پیش‌نویس', published: 'منتشر شده', changed: 'منتشر شده — تغییرات منتشرنشده دارد' };
 
 export default function BuilderPage({ recordId: initialId }: { recordId?: string }) {
-  const [record, setRecord] = useState<RecordInfo | null>(null);
+  const [record, setRecordState] = useState<RecordInfo | null>(null);
+  /**
+   * The record as of right now. A save that waited for the previous one must continue from the
+   * state that one left behind (new id, new revision), not from the last rendered one – or it
+   * would create the invitation twice / report a conflict with ourselves.
+   */
+  const recordRef = useRef<RecordInfo | null>(null);
+  const setRecord = useCallback((next: RecordInfo | null | ((r: RecordInfo | null) => RecordInfo | null)) => {
+    recordRef.current = typeof next === 'function' ? next(recordRef.current) : next;
+    setRecordState(recordRef.current);
+  }, []);
   const [config, setConfig] = useState<InvitationConfig>(() => (initialId ? blankInvitation() : loadLocalDraft()));
   const [step, setStep] = useState(0);
   const [slugState, setSlugState] = useState<SlugState>('idle');
@@ -142,12 +150,12 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
       }
 
       // Edit token: URL fragment (never reaches server logs) → this session → this browser's list.
-      const fromHash = decodeURIComponent(window.location.hash.slice(1));
+      const fromHash = decodeSafe(window.location.hash.slice(1));
       if (fromHash) {
-        sessionStorage.setItem(tokenKey(initialId), fromHash);
+        session.set(tokenKey(initialId), fromHash);
         history.replaceState(null, '', window.location.pathname);
       }
-      const token = fromHash || sessionStorage.getItem(tokenKey(initialId)) || getMyInvitations().find(i => i.id === initialId)?.editToken || '';
+      const token = fromHash || session.get(tokenKey(initialId)) || getMyInvitations().find(i => i.id === initialId)?.editToken || '';
       setEditAuth(token ? { id: initialId, token } : null);
       try {
         const r = await api.getRecord(initialId);
@@ -156,23 +164,31 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
         setRecord(infoFrom(r, token || undefined));
         setLastSaved(new Date(r.updatedAt));
         setSaveState('saved');
-        try {
-          const local = JSON.parse(localStorage.getItem(localEditKey(initialId)) || 'null');
-          if (local?.config && JSON.stringify(sanitizeInvitation(local.config)) !== savedJson.current) setRestorable({ config: sanitizeInvitation(local.config), savedAt: local.savedAt });
-          else localStorage.removeItem(localEditKey(initialId));
-        } catch {
-          /* ignore */
-        }
+        const unsaved = local.json<{ config: unknown; savedAt: string }>(localEditKey(initialId));
+        if (unsaved?.config && JSON.stringify(sanitizeInvitation(unsaved.config)) !== savedJson.current) setRestorable({ config: sanitizeInvitation(unsaved.config), savedAt: unsaved.savedAt });
+        else local.remove(localEditKey(initialId));
         setLoadState('ready');
       } catch (e) {
         const status = (e as ApiError).status;
         setLoadState(status === 404 ? 'notfound' : status === 401 || status === 403 ? 'locked' : 'error');
       }
     })();
-  }, [initialId]);
+  }, [initialId, setRecord]);
 
   // ---------- saving ----------
   const dirty = loadState === 'ready' && JSON.stringify(config) !== savedJson.current;
+
+  /** Run a request that changes the record; saves wait for it (and it waits for a running save). */
+  const exclusive = useCallback(async <T,>(fn: () => Promise<T>): Promise<T> => {
+    while (saving.current) await saving.current.catch(() => {});
+    const job = fn();
+    saving.current = job;
+    try {
+      return await job;
+    } finally {
+      saving.current = null;
+    }
+  }, []);
 
   const save = useCallback(
     async (cfg: InvitationConfig, force = false): Promise<RecordInfo | null> => {
@@ -181,6 +197,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
       const job = (async () => {
         setSaveState('saving');
         setSaveError('');
+        const record = recordRef.current;
         try {
           let info: RecordInfo;
           let slugConflict = false;
@@ -189,9 +206,9 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
             info = infoFrom(r, r.editToken);
             slugConflict = r.slugConflict;
             setEditAuth({ id: r.id, token: r.editToken });
-            sessionStorage.setItem(tokenKey(r.id), r.editToken);
+            session.set(tokenKey(r.id), r.editToken);
             saveMyInvitation({ id: r.id, editToken: r.editToken, slug: r.slug, company: cfg.company.name, event: cfg.event.title, createdAt: new Date().toISOString() });
-            localStorage.removeItem(LOCAL_DRAFT_KEY);
+            local.remove(LOCAL_DRAFT_KEY);
             history.replaceState(null, '', route(`builder/${r.id}`));
             document.title = 'ویرایش دعوتنامه';
           } else {
@@ -199,7 +216,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
             info = infoFrom(r, record.editToken);
             slugConflict = r.slugConflict;
             updateMyInvitation(record.id, { slug: r.slug, company: cfg.company.name, event: cfg.event.title });
-            localStorage.removeItem(localEditKey(record.id));
+            local.remove(localEditKey(record.id));
           }
           setRecord(info);
           // On an address conflict the server kept everything except the address; we show the
@@ -224,19 +241,15 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
         saving.current = null;
       }
     },
-    [record],
+    [setRecord],
   );
 
   // Autosave: locally right away, to the server shortly after typing stops (once there is something worth keeping).
   useEffect(() => {
     if (!dirty) return;
     setSaveState(s => (s === 'saving' ? s : 'dirty'));
-    try {
-      if (record) localStorage.setItem(localEditKey(record.id), JSON.stringify({ config, savedAt: new Date().toISOString() }));
-      else localStorage.setItem(LOCAL_DRAFT_KEY, JSON.stringify(config));
-    } catch {
-      /* storage full / private mode */
-    }
+    if (record) local.set(localEditKey(record.id), JSON.stringify({ config, savedAt: new Date().toISOString() }));
+    else local.set(LOCAL_DRAFT_KEY, JSON.stringify(config));
     const worthSaving = record || config.company.name.trim() || config.event.title.trim();
     if (!worthSaving || conflict) return;
     const t = window.setTimeout(() => save(config), 1500);
@@ -251,7 +264,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
     setLastSaved(new Date(r.updatedAt));
     setSaveState('saved');
     setConflict(null);
-  }, []);
+  }, [setRecord]);
 
   // Coming back to this tab: pick up changes made elsewhere (or flag a conflict if we have unsaved edits).
   useEffect(() => {
@@ -259,7 +272,8 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
     const check = async () => {
       if (document.hidden || saving.current) return;
       const r = await api.getRecord(record.id).catch(() => null);
-      if (!r || r.revision === record.revision) return;
+      // (a save of our own may have finished while we were asking)
+      if (!r || saving.current || r.revision <= (recordRef.current?.revision ?? 0)) return;
       if (JSON.stringify(config) === savedJson.current) adopt(r);
       else setConflict(r);
     };
@@ -323,13 +337,15 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
     }
     setPublishing(true);
     try {
-      const info = record ?? (await save(config));
-      if (!info) throw new Error(saveError || 'ذخیره ناموفق بود.');
-      const r = await api.publish(info.id, config, info.revision);
-      savedJson.current = JSON.stringify(config);
-      localStorage.removeItem(localEditKey(info.id));
-      updateMyInvitation(info.id, { slug: r.slug });
-      setRecord(infoFrom(r, info.editToken));
+      const info = recordRef.current ?? (await save(config));
+      if (!info) throw new Error('ذخیره ناموفق بود؛ اتصال اینترنت را بررسی کنید.');
+      await exclusive(async () => {
+        const r = await api.publish(info.id, config, recordRef.current?.revision ?? info.revision);
+        savedJson.current = JSON.stringify(config);
+        local.remove(localEditKey(info.id));
+        updateMyInvitation(info.id, { slug: r.slug });
+        setRecord(infoFrom(r, info.editToken));
+      });
       setSaveState('saved');
       setLastSaved(new Date());
       setJustPublished(true);
@@ -347,8 +363,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
   async function unpublish() {
     if (!record || !confirm('دعوتنامه از دسترس مهمانان خارج شود؟ آدرس لینک برای همین دعوتنامه رزرو می‌ماند و می‌توانید دوباره منتشرش کنید.')) return;
     try {
-      const r = await api.unpublish(record.id);
-      setRecord(infoFrom(r, record.editToken));
+      await exclusive(async () => setRecord(infoFrom(await api.unpublish(record.id), record.editToken)));
       setJustPublished(false);
     } catch (e) {
       alert((e as Error).message);
@@ -356,7 +371,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
   }
 
   async function duplicate(mode: CopyMode) {
-    if (dirty) await save(config);
+    if (dirty && !(await save(config))) throw new Error('ابتدا باید تغییرات این دعوتنامه ذخیره شود؛ ذخیره انجام نشد.');
     const r = await api.duplicate(record!.id, mode);
     saveMyInvitation({ id: r.id, editToken: r.editToken, slug: '', company: r.company, event: r.event, createdAt: new Date().toISOString() });
     window.location.href = editUrl(r.id, r.editToken);
@@ -367,7 +382,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
     setConfig(blankInvitation());
     setRevealErrors(false);
     setSlugState('idle');
-    localStorage.removeItem(LOCAL_DRAFT_KEY);
+    local.remove(LOCAL_DRAFT_KEY);
     goStep(0);
   };
 
@@ -475,7 +490,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
               </button>
               <button
                 onClick={() => {
-                  localStorage.removeItem(localEditKey(record!.id));
+                  local.remove(localEditKey(record!.id));
                   setRestorable(null);
                 }}
                 className="rounded-xl border border-(color:--ad-ink)/40 text-(color:--ad-ink) text-xs font-bold px-3 py-2"
@@ -573,18 +588,24 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
       </div>
 
       {showPreview && (
-        <div className="no-invert fixed inset-0 z-50 bg-slate-950 md:hidden">
+        <PreviewOverlay onClose={() => setShowPreview(false)}>
           <InvitationView config={config} embedded showMissing focus={focus} shareUrl={shareUrl} forcedLang={previewLang} guestName={step === STEP.guests ? 'جناب آقای نمونه' : ''} link={step === STEP.links ? previewLink.link : null} repCard={previewLink.t?.settings.repCard ?? true} showCompanyContact={previewLink.t?.settings.showCompanyContact ?? true} />
           <button onClick={() => setShowPreview(false)} className="absolute top-4 right-4 z-[200] inline-flex items-center gap-1.5 bg-white text-slate-900 rounded-full pl-4 pr-3 py-2 shadow-xl text-sm font-bold" aria-label="بستن پیش‌نمایش">
             <X className="w-5 h-5" /> بازگشت به ویرایش
           </button>
-        </div>
+        </PreviewOverlay>
       )}
 
       {conflict && (
         <ConflictModal
           server={conflict}
-          onLoadServer={() => adopt(conflict)}
+          onLoadServer={async () => {
+            // Keep this page's version in the history first, so nothing is lost by switching.
+            if (record && dirty) await api.snapshot(record.id, config, record.revision);
+            const latest = record ? await api.getRecord(record.id).catch(() => conflict) : conflict;
+            if (record) local.remove(localEditKey(record.id));
+            adopt(latest);
+          }}
           onOverwrite={() => {
             setRecord(r => (r ? { ...r, revision: conflict.revision } : r));
             setConflict(null);
@@ -592,8 +613,21 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
           }}
         />
       )}
-      {historyOpen && record && <HistoryModal id={record.id} hasPublished={!!record.publishedSlug} onClose={() => setHistoryOpen(false)} onRestored={adopt} />}
+      {historyOpen && record && <HistoryModal id={record.id} hasPublished={!!record.publishedSlug} onClose={() => setHistoryOpen(false)} onRestored={adopt} beforeRestore={async () => {
+        // The draft being replaced is kept in the history – including what was typed a second ago.
+        if (dirty && !(await save(config))) throw new Error('تغییرات فعلی ذخیره نشد، پس بازگردانی انجام نشد. اتصال اینترنت را بررسی کنید.');
+      }} />}
       {copyOpen && record && <DuplicateModal onClose={() => setCopyOpen(false)} onCopy={duplicate} />}
+    </div>
+  );
+}
+
+/** Full-screen live preview on phones. */
+function PreviewOverlay({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
+  const dialog = useDialog<HTMLDivElement>(onClose);
+  return (
+    <div {...dialog} aria-label="پیش‌نمایش" className="no-invert fixed inset-0 z-50 bg-slate-950 md:hidden outline-none">
+      {children}
     </div>
   );
 }
@@ -698,19 +732,11 @@ function AdminGate({ isEdit, onUnlock }: { isEdit: boolean; onUnlock: () => void
 }
 
 function CopyButton({ text, label = 'کپی' }: { text: string; label?: string }) {
-  const [copied, setCopied] = useState(false);
+  const c = useCopy();
   return (
-    <button
-      type="button"
-      onClick={async () => {
-        await navigator.clipboard.writeText(text).catch(() => {});
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1800);
-      }}
-      className="shrink-0 inline-flex items-center gap-1.5 rounded-xl btn-ink text-xs font-bold px-3 py-2.5 hover:bg-slate-700"
-    >
-      {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-      {copied ? 'کپی شد' : label}
+    <button type="button" onClick={() => c.copy(text)} className="shrink-0 inline-flex items-center gap-1.5 rounded-xl btn-ink text-xs font-bold px-3 py-2.5 hover:bg-slate-700">
+      {c.copied() ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+      {c.label(label)}
     </button>
   );
 }
@@ -935,12 +961,15 @@ function PublishStep({
 /** Monitoring dashboard for a published invitation (overall, or per link/rep/channel when tracking is on). */
 function ReportSection({ id, config }: { id: string; config: InvitationConfig }) {
   const [data, setData] = useState<{ stats: Stats; tracking: Tracking } | null>(null);
-  useEffect(() => {
+  const [error, setError] = useState('');
+  const load = useCallback(() => {
+    setError('');
     Promise.all([api.stats(id), api.tracking(id)])
-      .then(([stats, tracking]) => setData({ stats, tracking }))
-      .catch(() => {});
+      .then(([stats, tracking]) => setData({ stats, tracking: tracking.value }))
+      .catch(e => setError((e as Error).message));
   }, [id]);
-  if (!data) return null;
+  useEffect(load, [load]);
+  if (!data) return error ? <LoadFailed message={`آمار بارگذاری نشد: ${error}`} onRetry={load} /> : null;
   return (
     <Section
       title={data.tracking.settings.enabled ? 'داشبورد پایش لینک‌ها' : 'آمار بازدید'}

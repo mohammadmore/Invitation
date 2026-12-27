@@ -3,6 +3,7 @@
 // the phone going to sleep).
 
 import type { CheckinGuest } from '../shared/checkin';
+import { local } from './storage';
 
 export interface CheckinOp {
   opId: string;
@@ -27,31 +28,21 @@ export interface Problem {
 }
 
 interface Snapshot {
-  info: { company: string; event: string; timezone: string; theme?: { primary: string; accent: string } };
+  info: { company: string; event: string; timezone: string; endDate?: string; theme?: { primary: string; accent: string } };
   guests: CheckinGuest[];
   savedAt: string;
 }
 
-function read<T>(key: string, fallback: T): T {
-  try {
-    const v = localStorage.getItem(key);
-    return v ? (JSON.parse(v) as T) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-function write(key: string, value: unknown) {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    /* storage full: the queue is small, the list may be skipped */
-  }
-}
+const read = <T>(key: string, fallback: T): T => local.json<T>(key) ?? fallback;
+/** Returns false if the phone couldn't store it (then it only survives until the page is closed). */
+const write = (key: string, value: unknown) => local.set(key, JSON.stringify(value));
 
 export function offlineStore(id: string) {
   return {
     loadData: () => read<Snapshot | null>(`checkin-data:${id}`, null),
     saveData: (s: Snapshot) => write(`checkin-data:${id}`, s),
+    /** Guests' names and numbers must not stay on the phone longer than needed (the queue does until it is sent). */
+    clearData: () => local.remove(`checkin-data:${id}`),
     loadQueue: () => read<CheckinOp[]>(`checkin-queue:${id}`, []),
     saveQueue: (q: CheckinOp[]) => write(`checkin-queue:${id}`, q),
     loadProblems: () => read<Problem[]>(`checkin-problems:${id}`, []),

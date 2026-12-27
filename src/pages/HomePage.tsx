@@ -1,12 +1,13 @@
 import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
-import { ExternalLink, Pencil, Plus, Trash2, Sparkles, Lock, KeyRound, LogOut, CopyPlus, Settings, Search, Eye, Users, MessageSquare, CircleCheck } from 'lucide-react';
+import { ExternalLink, Pencil, Plus, Trash2, Sparkles, Lock, KeyRound, LogOut, CopyPlus, Settings, Search, Eye, Users, MessageSquare, CircleCheck, ArchiveRestore, TriangleAlert } from 'lucide-react';
 import { DuplicateModal } from '../builder/panels';
 import type { CopyMode } from '../shared/invitation';
-import { api, editUrl, forgetMyInvitation, getAdminPassword, getMyInvitations, saveMyInvitation, setAdminPassword, setEditAuth, type MyInvitation, type RecordStatus, type RecordSummary } from '../lib/api';
+import { api, editUrl, forgetMyInvitation, getAdminPassword, getMyInvitations, saveMyInvitation, setAdminPassword, setEditAuth, type MyInvitation, type RecordStatus, type RecordSummary, type TrashItem } from '../lib/api';
 import { route } from '../lib/paths';
 import { hideSplash } from '../lib/splash';
 import { ColorModeToggle, scopeClass, useAdminTheme } from '../lib/adminTheme';
+import { searchKey } from '../shared/text';
 
 type Filter = 'all' | 'draft' | 'published' | 'changed' | 'ended' | 'feedback';
 const FILTERS: [Filter, string][] = [
@@ -42,32 +43,49 @@ export default function HomePage() {
   const { style: palette, mode } = useAdminTheme(null, 'dark');
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
+  const [loadError, setLoadError] = useState('');
+  const [listLoading, setListLoading] = useState(false);
+  /** Invitations of this browser whose edit link was replaced by the admin */
+  const [revoked, setRevoked] = useState<Set<string>>(new Set());
   const [copyFrom, setCopyFrom] = useState<{ id: string; token?: string } | null>(null);
 
   useEffect(() => {
     hideSplash();
     document.title = 'سازنده دعوتنامه نمایشگاه';
     api.meta().then(m => setAdminRequired(m.adminRequired)).catch(() => {});
-    if (getAdminPassword()) loadAdmin();
-    // Current status of this browser's invitations
-    for (const item of getMyInvitations()) {
-      setEditAuth({ id: item.id, token: item.editToken });
-      api
-        .getRecord(item.id)
-        .then(r => setStatuses(s => ({ ...s, [item.id]: r.status })))
-        .catch(e => e.status === 404 && (forgetMyInvitation(item.id), setMine(getMyInvitations())));
-    }
-    setEditAuth(null);
+    (async () => {
+      if (getAdminPassword()) await loadAdmin(); // (first: an outdated password is dropped before it is sent again below)
+      // Current status of this browser's invitations
+      for (const item of getMyInvitations()) {
+        setEditAuth({ id: item.id, token: item.editToken });
+        api
+          .getRecord(item.id)
+          .then(r => setStatuses(s => ({ ...s, [item.id]: r.status })))
+          .catch(e => {
+            if (e.status === 401) setRevoked(s => new Set(s).add(item.id));
+            if (e.status !== 404) return;
+            forgetMyInvitation(item.id);
+            setMine(getMyInvitations());
+          });
+      }
+      setEditAuth(null);
+    })();
   }, []);
 
   async function loadAdmin() {
+    setLoadError('');
+    setListLoading(true);
     try {
       const r = await api.auth();
       setIsAdmin(r.admin);
       if (r.admin) setAll(await api.list());
       else setAdminPassword('');
-    } catch {
-      /* ignore */
+    } catch (e) {
+      // An error must not look like "there are no invitations".
+      setIsAdmin(true);
+      setLoadError((e as Error).message);
+    } finally {
+      setListLoading(false);
     }
   }
 
@@ -87,7 +105,7 @@ export default function HomePage() {
   }
 
   async function remove(id: string, label: string, token?: string) {
-    if (!confirm(`دعوتنامه «${label}» و فایل‌های آن برای همیشه حذف شود؟`)) return;
+    if (!confirm(`دعوتنامه «${label}» حذف شود؟\n\nلینک آن بلافاصله از دسترس مهمانان خارج می‌شود. مدیر تا ۳۰ روز می‌تواند آن را با همه پاسخ‌ها و آمار از بخش «حذف‌شده‌ها» برگرداند.`)) return;
     try {
       setEditAuth(token ? { id, token } : null);
       await api.remove(id);
@@ -99,6 +117,7 @@ export default function HomePage() {
     forgetMyInvitation(id);
     setMine(getMyInvitations());
     setAll(a => a.filter(i => i.id !== id));
+    setTrashKey(k => k + 1);
   }
 
   async function resetToken(item: RecordSummary) {
@@ -115,20 +134,21 @@ export default function HomePage() {
     }
   }
 
+  /** Changes whenever the trash should be loaded again */
+  const [trashKey, setTrashKey] = useState(0);
   const mineIds = new Set(mine.map(m => m.id));
 
   async function duplicate(mode: CopyMode) {
     setEditAuth(copyFrom?.token ? { id: copyFrom.id, token: copyFrom.token } : null);
-    const r = await api.duplicate(copyFrom!.id, mode);
-    setEditAuth(null);
+    const r = await api.duplicate(copyFrom!.id, mode).finally(() => setEditAuth(null));
     saveMyInvitation({ id: r.id, editToken: r.editToken, slug: '', company: r.company, event: r.event, createdAt: new Date().toISOString() });
     window.location.href = editUrl(r.id, r.editToken);
   }
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = searchKey(query);
     return all.filter(i => {
-      if (q && ![i.company, i.event, i.slug, i.id].some(v => v.toLowerCase().includes(q))) return false;
+      if (q && ![i.company, i.event, i.slug, i.id].some(v => searchKey(v).includes(q))) return false;
       switch (filter) {
         case 'draft':
           return i.status === 'draft';
@@ -179,6 +199,7 @@ export default function HomePage() {
                     <p className="font-bold truncate">{label(item.company, item.event)}</p>
                     <p className="text-xs text-slate-400 flex items-center gap-2 mt-0.5">
                       <StatusBadge status={statuses[item.id]} />
+                      {revoked.has(item.id) && <span className="text-[10px] font-bold rounded-full px-2 py-0.5 bg-rose-500/20 text-rose-300">لینک ویرایش عوض شده؛ لینک جدید را از مدیر بگیرید</span>}
                       {item.slug && <span dir="ltr">{route(item.slug)}</span>}
                     </p>
                   </div>
@@ -228,7 +249,15 @@ export default function HomePage() {
                 <input dir="ltr" readOnly value={issued.url} onFocus={e => e.target.select()} className="w-full rounded-xl bg-slate-950/30 border border-slate-50/10 px-3 py-2 text-xs font-mono" />
               </div>
             )}
-            {all.length === 0 && <p className="text-slate-400 text-sm">هنوز دعوتنامه‌ای ساخته نشده است.</p>}
+            {loadError && (
+              <p role="alert" className="mb-3 rounded-2xl bg-rose-500/15 border border-rose-400/30 p-3 text-sm text-rose-200">
+                فهرست دعوتنامه‌ها بارگذاری نشد: {loadError}{' '}
+                <button onClick={loadAdmin} className="font-bold underline">
+                  تلاش دوباره
+                </button>
+              </p>
+            )}
+            {all.length === 0 && !loadError && <p className="text-slate-400 text-sm">{listLoading ? 'در حال بارگذاری…' : 'هنوز دعوتنامه‌ای ساخته نشده است.'}</p>}
             {all.length > 0 && (
               <div className="mb-3 space-y-2">
                 <div className="relative">
@@ -246,12 +275,26 @@ export default function HomePage() {
             )}
             {all.length > 0 && filtered.length === 0 && <p className="text-slate-400 text-sm">موردی پیدا نشد.</p>}
             <ul className="space-y-2">
-              {filtered.map(item => (
+              {filtered.map(item => item.damaged === 'invitation' ? (
+                <li key={item.id} className="flex items-start gap-3 glass rounded-2xl p-4 border border-rose-400/40">
+                  <TriangleAlert className="w-5 h-5 shrink-0 text-rose-300" />
+                  <div className="flex-1 min-w-0 text-sm">
+                    <p className="font-bold text-rose-200">فایل این دعوتنامه روی سرور آسیب دیده است</p>
+                    <p className="text-xs text-slate-400 leading-relaxed mt-1">
+                      آدرس <span dir="ltr">{item.slug ? route(item.slug) : item.id}</span> برای آن نگه داشته شده و هیچ فایلی پاک نشده است. فایل <span dir="ltr">invitations/{item.id}.json</span> را از پشتیبان هاست برگردانید.
+                    </p>
+                  </div>
+                  <button onClick={() => remove(item.id, item.slug || item.id)} className="p-2 rounded-xl hover:bg-red-500/20 text-red-300" title="حذف">
+                    <Trash2 className="w-5 h-5" />
+                  </button>
+                </li>
+              ) : (
                 <li key={item.id} className="flex items-center gap-2 glass rounded-2xl p-4">
                   <div className="flex-1 min-w-0">
                     <p className="font-bold truncate">{label(item.company, item.event)}</p>
                     <p className="text-xs text-slate-400 flex flex-wrap items-center gap-2 mt-0.5">
                       <StatusBadge status={item.status} />
+                      {item.damaged === 'rsvps' && <span className="text-[10px] font-bold rounded-full px-2 py-0.5 bg-rose-500/20 text-rose-300">فایل پاسخ‌ها آسیب دیده؛ از پشتیبان برگردانید</span>}
                       {item.ended && <span className="text-[10px] font-bold rounded-full px-2 py-0.5 bg-slate-700 text-slate-300">تمام‌شده</span>}
                       {item.approved && (
                         <span className="inline-flex items-center gap-1 text-[10px] font-bold rounded-full px-2 py-0.5 bg-emerald-500/20 text-emerald-300">
@@ -299,6 +342,7 @@ export default function HomePage() {
                 </li>
               ))}
             </ul>
+            <Trash reloadKey={trashKey} onRestored={loadAdmin} />
           </section>
         ) : (
           adminRequired && (
@@ -312,6 +356,81 @@ export default function HomePage() {
         )}
       </div>
       <div className={`text-slate-900 ${scopeClass(mode, 'light')}`}>{copyFrom && <DuplicateModal onClose={() => setCopyFrom(null)} onCopy={duplicate} />}</div>
+    </div>
+  );
+}
+
+/** Deleted invitations: restorable for 30 days, then removed for good. */
+function Trash({ reloadKey, onRestored }: { reloadKey: number; onRestored: () => void }) {
+  const [items, setItems] = useState<TrashItem[]>([]);
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const [note, setNote] = useState('');
+
+  const load = () =>
+    api
+      .trash()
+      .then(setItems)
+      .catch(e => setError((e as Error).message));
+  useEffect(() => {
+    load();
+  }, [reloadKey]);
+
+  async function run(key: string, fn: () => Promise<void>) {
+    setBusy(key);
+    setError('');
+    setNote('');
+    try {
+      await fn();
+      await load();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy('');
+    }
+  }
+  const restore = (t: TrashItem) =>
+    run(t.key, async () => {
+      const { slugLost } = await api.restoreTrash(t.key);
+      setNote(slugLost ? `«${t.company || t.id}» برگردانده شد، ولی آدرس «${t.slug}» در این مدت به دعوتنامه دیگری داده شده؛ یک آدرس جدید انتخاب و دوباره منتشر کنید.` : `«${t.company || t.id}» برگردانده شد.`);
+      onRestored();
+    });
+  const purge = (t: TrashItem) => confirm(`«${t.company || t.id}» با همه پاسخ‌ها، آمار و فایل‌هایش برای همیشه حذف شود؟ این کار برگشت‌پذیر نیست.`) && run(t.key, async () => void (await api.purgeTrash(t.key)));
+
+  if (!items.length && !error && !note) return null;
+  const date = (iso: string) => new Date(iso).toLocaleDateString('fa-IR');
+  return (
+    <div className="mt-6 space-y-2">
+      <button onClick={() => setOpen(o => !o)} aria-expanded={open} className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-400 hover:text-slate-50">
+        <Trash2 className="w-4 h-4" /> حذف‌شده‌ها ({items.length.toLocaleString('fa-IR')})
+      </button>
+      {note && <p className="text-sm text-emerald-300">{note}</p>}
+      {error && (
+        <p role="alert" className="text-sm text-rose-300">
+          {error}
+        </p>
+      )}
+      {open && (
+        <ul className="space-y-2">
+          {items.map(t => (
+            <li key={t.key} className="flex items-center gap-2 glass rounded-2xl p-3">
+              <div className="flex-1 min-w-0">
+                <p className="font-bold text-sm truncate">{[t.company || 'بدون نام', t.event].filter(Boolean).join(' — ')}</p>
+                <p className="text-xs text-slate-400">
+                  حذف: {date(t.deletedAt)} · تا {date(t.until)} قابل بازگردانی{t.rsvps > 0 && ` · ${t.rsvps.toLocaleString('fa-IR')} پاسخ`}
+                </p>
+              </div>
+              <button disabled={!!busy} onClick={() => restore(t)} className="inline-flex items-center gap-1.5 rounded-xl bg-slate-50/10 hover:bg-slate-50/20 text-xs font-bold px-3 py-2 disabled:opacity-50">
+                <ArchiveRestore className="w-4 h-4" /> بازگردانی
+              </button>
+              <button disabled={!!busy} onClick={() => purge(t)} className="p-2 rounded-xl hover:bg-red-500/20 text-red-300 disabled:opacity-50" title="حذف همیشگی" aria-label="حذف همیشگی">
+                <Trash2 className="w-4 h-4" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

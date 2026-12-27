@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { CircleCheck, Copy, Download, Link2, Loader2, Plus, QrCode, Save, Trash2, TriangleAlert, UserPlus, Users, Wand2 } from 'lucide-react';
 import { api } from '../lib/api';
+import { useCopy } from '../lib/browser';
 import { linkUrl, repReportUrl } from '../lib/paths';
-import { CHANNELS, CODE_RE, channelLabel, randomCode, randomToken, type ChannelId, type PublicLinkInfo, type Rep, type TrackedLink, type Tracking } from '../shared/tracking';
+import { CHANNELS, CODE_RE, channelLabel, MAX_LINKS, MAX_REPS, randomCode, randomToken, UNSAFE_KEYS, type ChannelId, type PublicLinkInfo, type Rep, type TrackedLink, type Tracking } from '../shared/tracking';
+import { searchKey } from '../shared/text';
+import { LiveConflict, LiveStatus, LoadFailed, useLiveSettings } from './liveSettings';
 import { toCsv } from './panels';
 import { Field, ImageUpload, Section, TextInput, Toggle } from './ui';
 
@@ -23,19 +26,11 @@ function downloadCsv(name: string, text: string) {
 const newRepId = () => randomToken().slice(0, 10);
 
 function CopyBtn({ text, label = 'کپی' }: { text: string; label?: string }) {
-  const [done, setDone] = useState(false);
+  const c = useCopy();
   return (
-    <button
-      type="button"
-      onClick={async () => {
-        await navigator.clipboard.writeText(text).catch(() => {});
-        setDone(true);
-        window.setTimeout(() => setDone(false), 1500);
-      }}
-      className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2 py-1 text-[11px] font-bold hover:bg-slate-50"
-    >
-      {done ? <CircleCheck className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-      {done ? 'کپی شد' : label}
+    <button type="button" onClick={() => c.copy(text)} className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2 py-1 text-[11px] font-bold hover:bg-slate-50">
+      {c.copied() ? <CircleCheck className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+      {c.label(label)}
     </button>
   );
 }
@@ -57,53 +52,6 @@ export default function LinksStep({
   onEnsureSaved: () => Promise<string | null>;
   onPreview: (link: PublicLinkInfo | null, t: Tracking | null) => void;
 }) {
-  const [tracking, setTracking] = useState<Tracking | null>(null);
-  const [state, setState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
-  const [error, setError] = useState('');
-  const lastSaved = useRef('');
-  const liveSlug = publishedSlug || slug;
-
-  useEffect(() => {
-    if (!recordId) return;
-    api
-      .tracking(recordId)
-      .then(t => {
-        lastSaved.current = JSON.stringify(t);
-        setTracking(t);
-      })
-      .catch(e => setError(e.message));
-  }, [recordId]);
-
-  // Live preview: show the first rep's card while this step is open.
-  useEffect(() => {
-    if (!tracking?.settings.enabled) return onPreview(null, tracking);
-    const rep = tracking.reps[0];
-    onPreview(rep ? { code: 'demo', channel: 'other', rep } : null, tracking);
-  }, [tracking, onPreview]);
-  useEffect(() => () => onPreview(null, null), [onPreview]);
-
-  // Autosave (debounced) – takes effect immediately for guests.
-  useEffect(() => {
-    if (!tracking || !recordId || JSON.stringify(tracking) === lastSaved.current) return;
-    setState('saving');
-    const t = window.setTimeout(() => {
-      const json = JSON.stringify(tracking);
-      api
-        .saveTracking(recordId, tracking)
-        .then(() => {
-          lastSaved.current = json;
-          setState('saved');
-        })
-        .catch(e => {
-          setState('error');
-          setError(e.message);
-        });
-    }, 700);
-    return () => window.clearTimeout(t);
-  }, [tracking, recordId]);
-
-  const set = useCallback((fn: (t: Tracking) => Tracking) => setTracking(t => (t ? fn(structuredClone(t)) : t)), []);
-
   if (!recordId) {
     return (
       <Section title="لینک‌ها و کارشناس‌ها" description="برای ساخت لینک‌های جداگانه، ابتدا دعوتنامه باید ذخیره شود.">
@@ -113,8 +61,30 @@ export default function LinksStep({
       </Section>
     );
   }
+  return <LinksEditor key={recordId} recordId={recordId} slug={slug} publishedSlug={publishedSlug} onPreview={onPreview} />;
+}
+
+function LinksEditor({ recordId, slug, publishedSlug, onPreview }: { recordId: string; slug: string; publishedSlug: string; onPreview: (link: PublicLinkInfo | null, t: Tracking | null) => void }) {
+  const live = useLiveSettings<Tracking>({
+    load: () => api.tracking(recordId),
+    save: (t, rev, force) => api.saveTracking(recordId, t, rev, force),
+  });
+  const tracking = live.value;
+  const liveSlug = publishedSlug || slug;
+
+  // Live preview: show the first rep's card while this step is open.
+  useEffect(() => {
+    if (!tracking?.settings.enabled) return onPreview(null, tracking);
+    const rep = tracking.reps[0];
+    onPreview(rep ? { code: 'demo', channel: 'other', rep } : null, tracking);
+  }, [tracking, onPreview]);
+  useEffect(() => () => onPreview(null, null), [onPreview]);
+
+  const { update } = live;
+  const set = useCallback((fn: (t: Tracking) => Tracking) => update(t => fn(structuredClone(t))), [update]);
+
   if (!tracking) {
-    return error ? <p className="text-sm text-rose-600">{error}</p> : <Loader2 className="w-6 h-6 animate-spin text-(color:--ad-ink) mx-auto" />;
+    return live.loadError ? <LoadFailed message={live.loadError} onRetry={live.reload} /> : <Loader2 className="w-6 h-6 animate-spin text-(color:--ad-ink) mx-auto" />;
   }
 
   const s = tracking.settings;
@@ -132,12 +102,9 @@ export default function LinksStep({
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Toggle checked={s.enabled} onChange={v => setSetting('enabled', v)} label="چند لینک و پایش جداگانه فعال باشد" />
-          <span className="text-[11px] font-bold">
-            {state === 'saving' && <span className="text-slate-500">در حال ذخیره…</span>}
-            {state === 'saved' && <span className="text-emerald-600">ذخیره شد — بلافاصله اعمال می‌شود</span>}
-            {state === 'error' && <span className="text-rose-600">{error || 'ذخیره نشد'}</span>}
-          </span>
+          <LiveStatus live={live} />
         </div>
+        <LiveConflict live={live} />
         {!s.enabled && (
           <p className="text-sm text-slate-500 bg-slate-50 rounded-xl p-3 leading-relaxed">
             دعوتنامه با یک لینک واحد منتشر می‌شود و آمار کلی در «انتشار و گزارش» نمایش داده می‌شود. اگر بعداً فعال کنید، لینک اصلی همچنان کار می‌کند و تغییری نمی‌کند.
@@ -243,7 +210,8 @@ function RepsSection({ tracking, set, recordId }: { tracking: Tracking; set: (fn
           </div>
         </div>
       ))}
-      <button type="button" onClick={add} className="inline-flex items-center gap-2 rounded-xl border border-dashed border-slate-400 px-4 py-2.5 text-sm font-bold text-slate-700 hover:border-(color:--ad-ink) hover:text-(color:--ad-ink)">
+      {tracking.reps.length >= MAX_REPS && <p className="text-xs font-bold text-amber-700">حداکثر {fa(MAX_REPS)} کارشناس برای هر دعوتنامه ممکن است.</p>}
+      <button type="button" onClick={add} disabled={tracking.reps.length >= MAX_REPS} className="inline-flex items-center gap-2 rounded-xl border border-dashed border-slate-400 px-4 py-2.5 text-sm font-bold text-slate-700 hover:border-(color:--ad-ink) hover:text-(color:--ad-ink) disabled:opacity-50">
         <UserPlus className="w-4 h-4" /> افزودن کارشناس
       </button>
     </Section>
@@ -277,8 +245,17 @@ function LinksSection({ tracking, set, liveSlug, published }: { tracking: Tracki
     });
   };
 
+  /** Room for `n` more links? Otherwise say so instead of dropping some silently. */
+  const fits = (n: number) => {
+    if (tracking.links.length + n <= MAX_LINKS) return true;
+    setMsg(`حداکثر ${fa(MAX_LINKS)} لینک برای هر دعوتنامه ممکن است؛ الان ${fa(tracking.links.length)} لینک دارید و ${fa(n)} لینک دیگر جا نمی‌شود.`);
+    return false;
+  };
+
   const createOne = () => {
     const code = custom.trim().toLowerCase();
+    if (!fits(1)) return;
+    if (code && UNSAFE_KEYS.has(code)) return setMsg('این کد مجاز نیست؛ کد دیگری انتخاب کنید.');
     if (code && (!CODE_RE.test(code) || taken.has(code))) return setMsg(taken.has(code) ? 'این کد قبلاً استفاده شده است.' : 'کد فقط حروف انگلیسی کوچک، عدد و خط تیره (حداکثر ۲۴).');
     addLinks([{ label: label.trim() || [repName(repId) || 'شرکت', channelLabel(channel)].join(' — '), repId, channel }], code);
     setLabel('');
@@ -290,6 +267,7 @@ function LinksSection({ tracking, set, liveSlug, published }: { tracking: Tracki
     const reps = bulkReps.length ? bulkReps : [''];
     const items = reps.flatMap(r => bulkChannels.map(ch => ({ label: `${r ? repName(r) || 'کارشناس' : 'شرکت'} — ${channelLabel(ch)}`, repId: r, channel: ch })));
     if (!items.length) return setMsg('حداقل یک کانال انتخاب کنید.');
+    if (!fits(items.length)) return;
     addLinks(items);
     setMsg(`${fa(items.length)} لینک ساخته شد.`);
     setBulkChannels([]);
@@ -313,7 +291,7 @@ function LinksSection({ tracking, set, liveSlug, published }: { tracking: Tracki
     download(`qr-${liveSlug}-${l.code}.png`, await QR.toDataURL(url(l.code), { width: 800, margin: 2, errorCorrectionLevel: 'M' }));
   };
 
-  const shown = tracking.links.filter(l => !filter || [l.label, l.code, repName(l.repId), channelLabel(l.channel)].some(v => v.toLowerCase().includes(filter.toLowerCase())));
+  const shown = tracking.links.filter(l => !filter || [l.label, l.code, repName(l.repId), channelLabel(l.channel)].some(v => searchKey(v).includes(searchKey(filter))));
   const toggle = <T,>(arr: T[], v: T) => (arr.includes(v) ? arr.filter(x => x !== v) : [...arr, v]);
 
   return (

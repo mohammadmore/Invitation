@@ -2,8 +2,10 @@ import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import { CircleCheck, Eye, MessageSquare, TriangleAlert, X } from 'lucide-react';
 import InvitationView from '../invitation/InvitationView';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
+import { decodeSafe, useDialog } from '../lib/browser';
 import { hideSplash } from '../lib/splash';
+import { local } from '../lib/storage';
 import { ColorModeToggle, scopeClass, useColorMode } from '../lib/adminTheme';
 import { adminPalette } from '../shared/color';
 import { validateForPublish, type InvitationConfig } from '../shared/invitation';
@@ -12,9 +14,10 @@ import { validateForPublish, type InvitationConfig } from '../shared/invitation'
 export default function PreviewPage({ id }: { id: string }) {
   const [config, setConfig] = useState<InvitationConfig | null>(null);
   const [revision, setRevision] = useState(0);
-  const [error, setError] = useState(false);
+  const [published, setPublished] = useState(false);
+  const [error, setError] = useState<'denied' | 'network' | null>(null);
   const [panel, setPanel] = useState(false);
-  const token = decodeURIComponent(window.location.hash.slice(1));
+  const token = decodeSafe(window.location.hash.slice(1));
   const params = new URLSearchParams(window.location.search);
 
   useEffect(() => {
@@ -24,8 +27,9 @@ export default function PreviewPage({ id }: { id: string }) {
       .then(r => {
         setConfig(r.config);
         setRevision(r.revision);
+        setPublished(r.published);
       })
-      .catch(() => setError(true))
+      .catch(e => setError(e instanceof ApiError && e.status === 404 ? 'denied' : 'network'))
       .finally(hideSplash);
   }, [id, token]);
 
@@ -41,8 +45,13 @@ export default function PreviewPage({ id }: { id: string }) {
   if (error) {
     return (
       <div className="min-h-[100dvh] flex flex-col items-center justify-center gap-3 bg-slate-900 text-white p-6 text-center">
-        <p className="text-2xl font-black">پیش‌نمایش در دسترس نیست</p>
-        <p className="text-slate-400">لینک را بررسی کنید یا از طراح دعوتنامه لینک جدید بگیرید.</p>
+        <p className="text-2xl font-black">{error === 'denied' ? 'پیش‌نمایش در دسترس نیست' : 'ارتباط برقرار نشد'}</p>
+        <p className="text-slate-400">{error === 'denied' ? 'لینک را بررسی کنید یا از طراح دعوتنامه لینک جدید بگیرید.' : 'اتصال اینترنت را بررسی کنید.'}</p>
+        {error === 'network' && (
+          <button onClick={() => window.location.reload()} className="mt-2 rounded-xl bg-white text-slate-900 font-bold px-5 py-2.5">
+            تلاش دوباره
+          </button>
+        )}
       </div>
     );
   }
@@ -56,7 +65,7 @@ export default function PreviewPage({ id }: { id: string }) {
         </button>
         <div className={`no-invert pointer-events-auto flex items-center gap-2 rounded-full px-4 py-2 text-xs font-bold shadow-xl ${missing ? 'bg-red-600 text-white' : 'bg-slate-900/90 text-white'}`}>
           {missing ? <TriangleAlert className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-          {missing ? `پیش‌نمایش — منتشر نشده — ${missing.toLocaleString('fa-IR')} مورد هنوز تکمیل نشده (کادر قرمز)` : 'پیش‌نمایش — هنوز منتشر نشده'}
+          {[published ? 'پیش‌نمایش آخرین تغییرات — دعوتنامه منتشر شده است' : 'پیش‌نمایش — هنوز منتشر نشده', missing ? `${missing.toLocaleString('fa-IR')} مورد هنوز تکمیل نشده (کادر قرمز)` : ''].filter(Boolean).join(' — ')}
         </div>
       </div>
       {panel && <FeedbackPanel scope={scope} palette={palette} id={id} token={token} revision={revision} missing={missing} onClose={() => setPanel(false)} />}
@@ -65,11 +74,12 @@ export default function PreviewPage({ id }: { id: string }) {
 }
 
 function FeedbackPanel({ scope, palette, id, token, revision, missing, onClose }: { scope: string; palette: React.CSSProperties; id: string; token: string; revision: number; missing: number; onClose: () => void }) {
-  const [name, setName] = useState(() => localStorage.getItem('feedback-name') || '');
+  const [name, setName] = useState(() => local.get('feedback-name') || '');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState<'' | 'comment' | 'approved'>('');
   const [error, setError] = useState('');
+  const dialog = useDialog<HTMLDivElement>(onClose);
 
   async function send(approved: boolean) {
     if (!approved && !message.trim()) return setError('متن نظر را بنویسید.');
@@ -77,7 +87,7 @@ function FeedbackPanel({ scope, palette, id, token, revision, missing, onClose }
     setBusy(true);
     setError('');
     try {
-      localStorage.setItem('feedback-name', name);
+      local.set('feedback-name', name);
       await api.sendFeedback(id, token, { name: name.trim(), message: message.trim(), approved, revision });
       setDone(approved ? 'approved' : 'comment');
       setMessage('');
@@ -90,7 +100,7 @@ function FeedbackPanel({ scope, palette, id, token, revision, missing, onClose }
 
   return (
     <div className={`${scope} fixed inset-0 z-[200] bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-3`} style={palette} dir="rtl" onClick={onClose}>
-      <div onClick={e => e.stopPropagation()} className="w-full max-w-md bg-white rounded-3xl shadow-2xl p-5 space-y-3 text-slate-800">
+      <div {...dialog} aria-label="نظر شما درباره دعوتنامه" onClick={e => e.stopPropagation()} className="outline-none w-full max-w-md bg-white rounded-3xl shadow-2xl p-5 space-y-3 text-slate-800">
         <div className="flex items-center justify-between">
           <h2 className="font-black text-lg flex-1">نظر شما درباره دعوتنامه</h2>
           <ColorModeToggle className="text-slate-500" />

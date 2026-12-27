@@ -1,11 +1,15 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Camera, CameraOff, CircleCheck, CloudOff, Keyboard, Loader2, RefreshCw, RotateCcw, Search, ScanLine, TriangleAlert, UserPlus, Users, Wifi, XCircle } from 'lucide-react';
+import CountInput from '../lib/CountInput';
+import { decodeSafe } from '../lib/browser';
 import { apiUrl, BASE } from '../lib/paths';
+import { local } from '../lib/storage';
 import { hideSplash } from '../lib/splash';
 import { ColorModeToggle, useAdminTheme } from '../lib/adminTheme';
 import { offlineStore, newOpId, type CheckinOp, type Problem } from '../lib/checkinOffline';
 import { ticketFromScan, type CheckinGuest, type ScanStatus } from '../shared/checkin';
+import { searchKey } from '../shared/text';
 import { channelLabel } from '../shared/tracking';
 
 const fa = (n: number) => n.toLocaleString('fa-IR');
@@ -16,7 +20,8 @@ const dayOf = (iso: string) => new Intl.DateTimeFormat('en-CA', { timeZone: venu
 
 type Tab = 'scan' | 'search' | 'walkin' | 'present';
 interface Result {
-  status: ScanStatus | 'unknown';
+  /** unknown: not in the list on this phone · notticket: a QR code or text that is no ticket at all */
+  status: ScanStatus | 'unknown' | 'notticket';
   guest: CheckinGuest | null;
   code: string;
   /** Saved on this phone only, waiting to be sent */
@@ -26,8 +31,12 @@ interface Info {
   company: string;
   event: string;
   timezone: string;
+  endDate?: string;
   theme?: { primary: string; accent: string };
 }
+
+/** The guest list is no longer needed on the phone from two days after the event. */
+const isOver = (i: Info | null) => !!i?.endDate && new Intl.DateTimeFormat('en-CA', { timeZone: i.timezone || venueTz }).format(new Date(Date.now() - 2 * 86_400_000)) > i.endDate;
 
 class Offline extends Error {}
 
@@ -36,9 +45,9 @@ async function postOps(id: string, k: string, ops: CheckinOp[]) {
   const ctrl = new AbortController();
   const timer = window.setTimeout(() => ctrl.abort(), 8000);
   try {
-    const res = await fetch(apiUrl(`checkin/${encodeURIComponent(id)}/sync?k=${encodeURIComponent(k)}`), {
+    const res = await fetch(apiUrl(`checkin/${encodeURIComponent(id)}/sync`), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-access-token': k },
       body: JSON.stringify({ ops }),
       signal: ctrl.signal,
     });
@@ -57,7 +66,7 @@ async function fetchList(id: string, k: string) {
   const ctrl = new AbortController();
   const timer = window.setTimeout(() => ctrl.abort(), 8000);
   try {
-    const res = await fetch(apiUrl(`checkin/${encodeURIComponent(id)}?k=${encodeURIComponent(k)}`), { signal: ctrl.signal, cache: 'no-store' });
+    const res = await fetch(apiUrl(`checkin/${encodeURIComponent(id)}`), { headers: { 'x-access-token': k }, signal: ctrl.signal, cache: 'no-store' });
     if (res.status === 404) throw new Error('revoked');
     if (!res.ok) throw new Offline();
     return (await res.json()) as Info & { guests: CheckinGuest[] };
@@ -117,9 +126,14 @@ function feedback(ok: boolean) {
 
 /** Booth staff page: scan guests' ticket QR codes, search, register walk-ins. */
 export default function CheckinPage({ id }: { id: string }) {
-  const token = decodeURIComponent(window.location.hash.slice(1));
+  const token = decodeSafe(window.location.hash.slice(1));
   const store = useMemo(() => offlineStore(id), [id]);
-  const cached = useMemo(() => store.loadData(), [store]);
+  const cached = useMemo(() => {
+    const data = store.loadData();
+    if (!isOver(data?.info ?? null)) return data;
+    store.clearData();
+    return null;
+  }, [store]);
   const [info, setInfo] = useState<Info | null>(cached?.info ?? null);
   // Dark glass in the invitation's own palette (cached, so it works offline too)
   const { style: palette } = useAdminTheme(info?.theme, 'dark');
@@ -136,7 +150,7 @@ export default function CheckinPage({ id }: { id: string }) {
   const [offlineReady, setOfflineReady] = useState(false);
   const [fatal, setFatal] = useState<'' | 'revoked' | 'firstload'>('');
   const [tab, setTab] = useState<Tab>('scan');
-  const [staff, setStaff] = useState(() => localStorage.getItem('checkin-staff') || '');
+  const [staff, setStaff] = useState(() => local.get('checkin-staff') || '');
   const [result, setResult] = useState<Result | null>(null);
   const resultTimer = useRef<number>(0);
   /** The sync currently running (a new one waits for it instead of reporting "offline") */
@@ -145,24 +159,30 @@ export default function CheckinPage({ id }: { id: string }) {
   // What the staff see = server list + queued (not yet synced) operations applied on top.
   const guests = useMemo(() => queue.reduce((list, op) => applyLocal(list, op).list, serverGuests), [serverGuests, queue]);
 
-  useEffect(() => store.saveQueue(queue), [queue, store]);
-  useEffect(() => store.saveProblems(problems), [problems, store]);
-  useEffect(() => localStorage.setItem('checkin-staff', staff), [staff]);
+  /** This browser refuses to store anything: unsent entries would be lost if the page is closed */
+  const [cantStore, setCantStore] = useState(false);
+  useEffect(() => setCantStore(!store.saveQueue(queue)), [queue, store]);
+  useEffect(() => void store.saveProblems(problems), [problems, store]);
+  useEffect(() => void local.set('checkin-staff', staff), [staff]);
   if (info) venueTz = info.timezone || venueTz;
 
   const refresh = useCallback(async () => {
     try {
       const r = await fetchList(id, token);
-      const i: Info = { company: r.company, event: r.event, timezone: r.timezone, theme: r.theme };
+      const i: Info = { company: r.company, event: r.event, timezone: r.timezone, endDate: r.endDate, theme: r.theme };
       setInfo(prev => (prev && JSON.stringify(prev) === JSON.stringify(i) ? prev : i));
       setServerGuests(r.guests);
       const at = new Date().toISOString();
       setLastSync(at);
-      store.saveData({ info: i, guests: r.guests, savedAt: at });
+      if (isOver(i)) store.clearData();
+      else store.saveData({ info: i, guests: r.guests, savedAt: at });
       setOnline(true);
     } catch (e) {
-      if ((e as Error).message === 'revoked') setFatal('revoked');
-      else {
+      if ((e as Error).message === 'revoked') {
+        // Access withdrawn: the guests' details must not stay on this phone. (Unsent entries are kept.)
+        store.clearData();
+        setFatal('revoked');
+      } else {
         setOnline(false);
         if (!store.loadData()) setFatal('firstload');
       }
@@ -194,7 +214,7 @@ export default function CheckinPage({ id }: { id: string }) {
           if (!r.guest) continue;
           next = [r.guest, ...next.filter(g => g.id !== r.guest!.id && g.id !== `local-${r.opId}`)];
         }
-        store.saveData({ info: infoRef.current ?? { company: '', event: '', timezone: venueTz }, guests: next, savedAt: new Date().toISOString() });
+        if (infoRef.current && !isOver(infoRef.current)) store.saveData({ info: infoRef.current, guests: next, savedAt: new Date().toISOString() });
         return next;
       });
       const done = new Set(batch.map(o => o.opId));
@@ -207,7 +227,10 @@ export default function CheckinPage({ id }: { id: string }) {
       // Results of operations sent earlier by another flush are also reported to the caller.
       return byOp;
     } catch (e) {
-      if ((e as Error).message === 'revoked') setFatal('revoked');
+      if ((e as Error).message === 'revoked') {
+        store.clearData();
+        setFatal('revoked');
+      }
       setOnline(false);
       return null;
     } finally {
@@ -249,12 +272,20 @@ export default function CheckinPage({ id }: { id: string }) {
         const shell = await fetch(window.location.pathname, { cache: 'no-store' });
         if (shell.ok) await cache.put(new URL('__shell', new URL(`${BASE}checkin/`, window.location.origin)).href, shell);
         await new Promise(r => window.setTimeout(r, 1500)); // let lazy chunks and fonts finish loading
-        const urls = performance
-          .getEntriesByType('resource')
-          .map(e => e.name)
-          .filter(u => u.startsWith(window.location.origin) && !u.includes('/api/'));
-        await Promise.all([...new Set(urls)].map(u => cache.add(u).catch(() => {})));
+        const urls = new Set(
+          performance
+            .getEntriesByType('resource')
+            .map(e => e.name)
+            .filter(u => u.startsWith(window.location.origin) && !u.includes('/api/')),
+        );
+        const stored = await Promise.all([...urls].map(u => cache.add(u).then(() => true, () => false)));
         setOfflineReady(true);
+        // After an update: drop the previous version's files, once the new ones are safely stored.
+        const build = document.querySelector<HTMLScriptElement>('script[type="module"][src]')?.src ?? '';
+        if (build && stored.every(Boolean) && local.get('checkin-build') !== build) {
+          for (const req of await cache.keys()) if (req.url.includes('/assets/') && !urls.has(req.url)) await cache.delete(req);
+          local.set('checkin-build', build);
+        }
       })
       .catch(() => {});
   }, []);
@@ -280,7 +311,7 @@ export default function CheckinPage({ id }: { id: string }) {
       setResult(null);
       return;
     }
-    const local = applyLocal(guests, op);
+    const here = applyLocal(guests, op);
     op.offline = !online;
     const q = [...store.loadQueue(), op];
     store.saveQueue(q);
@@ -293,11 +324,14 @@ export default function CheckinPage({ id }: { id: string }) {
       // Offline: answer from the list stored on this phone.
       setQueue(cur => cur.map(o => (o.opId === op.opId ? { ...o, offline: true } : o)));
       store.saveQueue(store.loadQueue().map(o => (o.opId === op.opId ? { ...o, offline: true } : o)));
-      showResult({ status: local.status, guest: local.guest, code: op.ticket ?? '', pending: true });
+      showResult({ status: here.status, guest: here.guest, code: op.ticket ?? '', pending: true });
     } else {
       setResult(null);
     }
   };
+
+  /** A scanned QR code or typed text; '' = it isn't one of our tickets (nothing to record then). */
+  const onCode = (code: string, raw: string) => (code ? submit({ type: 'scan', ticket: code }) : showResult({ status: 'notticket', guest: null, code: raw.slice(0, 60) }));
 
   const today = useMemo(() => (info ? new Intl.DateTimeFormat('en-CA', { timeZone: info.timezone }).format(new Date()) : ''), [info]);
   const present = guests.filter(g => g.checkedInAt);
@@ -343,6 +377,7 @@ export default function CheckinPage({ id }: { id: string }) {
           <input value={staff} onChange={e => setStaff(e.target.value)} placeholder="نام شما (متصدی)" className="w-36 rounded-xl bg-slate-50/10 border border-slate-50/10 px-3 py-2 text-xs outline-none focus:border-(color:--ad-ink)" />
         </div>
         <SyncBar online={online} queued={queue.length} syncing={syncing} lastSync={lastSync} offlineReady={offlineReady} onSync={() => flush().then(() => refresh())} />
+        {cantStore && <p className="rounded-2xl bg-rose-500/15 border border-rose-400/30 p-3 text-xs font-bold text-rose-100 leading-relaxed">این مرورگر اجازه ذخیره روی گوشی را نمی‌دهد؛ تا وقتی ثبت‌ها ارسال نشده‌اند این صفحه را نبندید (یا از حالت عادی مرورگر استفاده کنید).</p>}
         {problems.length > 0 && (
           <div className="rounded-2xl bg-rose-500/15 border border-rose-400/30 p-3 text-xs space-y-1">
             <p className="font-black text-rose-200">{fa(problems.length)} کد هنگام همگام‌سازی نامعتبر بود (در حالت آفلاین ثبت شده بود):</p>
@@ -367,7 +402,7 @@ export default function CheckinPage({ id }: { id: string }) {
       </header>
 
       <main className="max-w-xl mx-auto px-4">
-        {tab === 'scan' && <Scanner onCode={code => submit({ type: 'scan', ticket: code })} paused={!!result} />}
+        {tab === 'scan' && <Scanner onCode={onCode} paused={!!result} />}
         {tab === 'search' && <SearchList guests={guests} onCheckIn={g => submit({ type: 'scan', rsvpId: g.id })} />}
         {tab === 'walkin' && <WalkIn onSubmit={async data => submit({ type: 'walkin', ...data })} />}
         {tab === 'present' && <PresentList guests={present} onUndo={g => submit({ type: 'undo', rsvpId: g.id })} />}
@@ -446,7 +481,7 @@ function ResultCard({ result, onClose, onUndo }: { result: Result; onClose: () =
       <div className={`max-w-xl mx-auto rounded-3xl ${style} p-5 shadow-2xl space-y-2`}>
         <p className="flex items-center gap-2 text-lg font-black">
           <Icon className="w-7 h-7" />
-          {status === 'ok' ? 'خوش آمدید — حضور ثبت شد' : status === 'already' ? `قبلاً ثبت شده (${timeOf(guest?.checkedInAt ?? '')})` : status === 'unknown' ? 'ذخیره شد — بعداً بررسی می‌شود' : 'بلیت پیدا نشد'}
+          {status === 'ok' ? 'خوش آمدید — حضور ثبت شد' : status === 'already' ? `قبلاً ثبت شده (${timeOf(guest?.checkedInAt ?? '')})` : status === 'unknown' ? 'ذخیره شد — بعداً بررسی می‌شود' : status === 'notticket' ? 'این کد بلیت نیست' : 'بلیت پیدا نشد'}
         </p>
         {result.pending && <p className="text-[11px] font-bold opacity-90">آفلاین: روی همین گوشی ذخیره شد و با وصل شدن اینترنت ارسال می‌شود.</p>}
         {guest ? (
@@ -467,6 +502,11 @@ function ResultCard({ result, onClose, onUndo }: { result: Result; onClose: () =
               </button>
             )}
           </>
+        ) : status === 'notticket' ? (
+          <p className="text-sm opacity-90 break-all">
+            <span dir="ltr">{result.code}</span>
+            <span className="block mt-1">این QR یا متن، بلیت دعوتنامه نیست و چیزی ثبت نشد. از مهمان بخواهید صفحه بلیت خود را نشان دهد یا نامش را در «جست‌وجو» پیدا کنید.</span>
+          </p>
         ) : status === 'unknown' ? (
           <p className="text-sm opacity-90">
             <span dir="ltr">{result.code}</span> — این کد در فهرست ذخیره‌شده روی این گوشی نیست (شاید مهمان بعد از آخرین همگام‌سازی اعلام حضور کرده). ثبت شد و پس از اتصال بررسی می‌شود.
@@ -482,14 +522,18 @@ function ResultCard({ result, onClose, onUndo }: { result: Result; onClose: () =
 }
 
 /** Camera QR scanner: native BarcodeDetector when available, jsQR otherwise (iPhone). */
-function Scanner({ onCode, paused }: { onCode: (code: string) => void; paused: boolean }) {
+function Scanner({ onCode, paused }: { onCode: (code: string, raw: string) => void; paused: boolean }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [on, setOn] = useState(false);
   const [camError, setCamError] = useState('');
   const [manual, setManual] = useState('');
+  const [manualError, setManualError] = useState('');
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
   const last = useRef({ code: '', at: 0 });
+  // The page re-renders often (every sync): the camera must not restart because of that.
+  const onCodeRef = useRef(onCode);
+  onCodeRef.current = onCode;
 
   useEffect(() => {
     if (!on) return;
@@ -500,16 +544,27 @@ function Scanner({ onCode, paused }: { onCode: (code: string) => void; paused: b
       try {
         stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
       } catch {
+        if (stopped) return;
         setCamError('دسترسی به دوربین ممکن نشد. اجازه دوربین را در مرورگر بدهید (صفحه باید با https باز شده باشد) یا کد را دستی وارد کنید.');
         setOn(false);
         return;
       }
-      const video = videoRef.current!;
+      const video = videoRef.current;
+      if (stopped || !video) {
+        // Switched off (or left the page) while the browser was still asking for permission.
+        stream.getTracks().forEach(t => t.stop());
+        return;
+      }
       video.srcObject = stream;
       await video.play().catch(() => {});
       const Detector = (window as any).BarcodeDetector;
       const detector = Detector ? new Detector({ formats: ['qr_code'] }) : null;
-      const jsQR = detector ? null : (await import('jsqr')).default;
+      const jsQR = detector ? null : ((await import('jsqr').catch(() => null))?.default ?? null);
+      if (!detector && !jsQR && !stopped) {
+        setCamError('اسکنر بارگذاری نشد؛ اتصال اینترنت را بررسی کنید و دوباره روشن کنید، یا کد را دستی وارد کنید.');
+        setOn(false);
+        return;
+      }
       const canvas = document.createElement('canvas');
       const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
       const tick = async () => {
@@ -527,11 +582,10 @@ function Scanner({ onCode, paused }: { onCode: (code: string) => void; paused: b
             ctx.drawImage(video, 0, 0, w, h);
             text = jsQR(ctx.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: 'dontInvert' })?.data ?? '';
           }
-          const code = text ? ticketFromScan(text) || `?${text.slice(0, 40)}` : '';
           // Ignore the same code for a few seconds (the guest is still holding it up).
-          if (code && (code !== last.current.code || Date.now() - last.current.at > 5000)) {
-            last.current = { code, at: Date.now() };
-            onCode(code.startsWith('?') ? '' : code);
+          if (text && !stopped && (text !== last.current.code || Date.now() - last.current.at > 5000)) {
+            last.current = { code: text, at: Date.now() };
+            onCodeRef.current(ticketFromScan(text), text);
           }
         }
         timer = window.setTimeout(tick, 200);
@@ -543,7 +597,7 @@ function Scanner({ onCode, paused }: { onCode: (code: string) => void; paused: b
       window.clearTimeout(timer);
       stream?.getTracks().forEach(t => t.stop());
     };
-  }, [on, onCode]);
+  }, [on]);
 
   return (
     <div className="space-y-3">
@@ -566,9 +620,11 @@ function Scanner({ onCode, paused }: { onCode: (code: string) => void; paused: b
       <form
         onSubmit={e => {
           e.preventDefault();
+          if (!manual.trim()) return;
           const code = ticketFromScan(manual);
+          setManualError(code ? '' : 'این کد کامل یا درست نیست؛ کد بلیت ۸ حرف و عدد انگلیسی است.');
           if (code) {
-            onCode(code);
+            onCode(code, manual);
             setManual('');
           }
         }}
@@ -579,13 +635,18 @@ function Scanner({ onCode, paused }: { onCode: (code: string) => void; paused: b
           <input
             dir="ltr"
             value={manual}
-            onChange={e => setManual(e.target.value.toUpperCase())}
+            onChange={e => (setManual(e.target.value.toUpperCase()), setManualError(''))}
             placeholder="کد ۸ حرفی بلیت"
             className="w-full rounded-xl bg-slate-50/10 border border-slate-50/10 pr-9 pl-3 py-3 font-mono tracking-widest placeholder:tracking-normal placeholder:font-sans outline-none focus:border-(color:--ad-ink)"
           />
         </div>
         <button className="rounded-xl btn-ad text-white font-black px-4">ثبت</button>
       </form>
+      {manualError && (
+        <p role="alert" className="text-xs text-amber-300 leading-relaxed">
+          {manualError}
+        </p>
+      )}
     </div>
   );
 }
@@ -593,9 +654,8 @@ function Scanner({ onCode, paused }: { onCode: (code: string) => void; paused: b
 function SearchList({ guests, onCheckIn }: { guests: CheckinGuest[]; onCheckIn: (g: CheckinGuest) => void }) {
   const [q, setQ] = useState('');
   const list = useMemo(() => {
-    const s = q.trim().toLowerCase();
-    const norm = (v: string) => v.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-    return (s ? guests.filter(g => [g.name, g.org, g.phone, g.ticket].some(v => norm(v).includes(norm(s)))) : guests).slice(0, 100);
+    const s = searchKey(q);
+    return (s ? guests.filter(g => [g.name, g.org, g.phone, g.ticket].some(v => searchKey(v).includes(s))) : guests).slice(0, 100);
   }, [q, guests]);
   return (
     <div className="space-y-3">
@@ -650,7 +710,7 @@ function WalkIn({ onSubmit }: { onSubmit: (d: { name: string; phone: string; org
       <input dir="ltr" inputMode="tel" value={phone} onChange={e => setPhone(e.target.value)} placeholder="شماره تماس" className={`${input} text-left`} />
       <label className="flex items-center gap-3 text-sm text-slate-300">
         تعداد نفرات
-        <input type="number" min={1} max={20} value={count} onChange={e => setCount(Math.max(1, Number(e.target.value) || 1))} className="w-20 rounded-xl bg-slate-50/10 border border-slate-50/10 px-3 py-2" />
+        <CountInput value={count} onChange={setCount} className="w-20 rounded-xl bg-slate-50/10 border border-slate-50/10 px-3 py-2" />
       </label>
       <button disabled={busy || !name.trim()} className="w-full rounded-2xl btn-ad text-white font-black py-3.5 disabled:opacity-50">
         ثبت و ورود

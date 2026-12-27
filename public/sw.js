@@ -2,6 +2,7 @@
 // Guest invitation pages are never controlled by it.
 //  - Page loads: network first, fall back to the cached app shell when the booth is offline.
 //  - Static files (scripts, styles, fonts): cache first (they are content-hashed).
+//    After an update the check-in page removes the previous version's files from this cache.
 //  - API calls are never cached here; the page keeps its own offline data and queue.
 const CACHE = 'expo-checkin-v1';
 const SHELL = new URL('__shell', self.registration.scope).href;
@@ -26,6 +27,12 @@ function withTimeout(promise, ms) {
   });
 }
 
+/** Store a copy (cloned right away: the page starts reading the original immediately). */
+function keep(event, key, res) {
+  const copy = res.clone();
+  event.waitUntil(caches.open(CACHE).then(c => c.put(key, copy)).catch(() => {}));
+}
+
 self.addEventListener('fetch', event => {
   const req = event.request;
   if (req.method !== 'GET') return;
@@ -36,7 +43,7 @@ self.addEventListener('fetch', event => {
     event.respondWith(
       withTimeout(fetch(req), 5000)
         .then(res => {
-          if (res.ok) caches.open(CACHE).then(c => c.put(SHELL, res.clone()));
+          if (res.ok) keep(event, SHELL, res);
           return res;
         })
         .catch(() => caches.match(SHELL).then(r => r || new Response('Offline', { status: 503 }))),
@@ -49,7 +56,7 @@ self.addEventListener('fetch', event => {
       hit =>
         hit ||
         fetch(req).then(res => {
-          if (res.ok && res.type === 'basic') caches.open(CACHE).then(c => c.put(req, res.clone()));
+          if (res.ok && res.type === 'basic') keep(event, req, res);
           return res;
         }),
     ),

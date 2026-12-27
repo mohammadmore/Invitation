@@ -1,6 +1,8 @@
 // Booth check-in: each attendance confirmation gets a personal ticket (QR); booth staff scan it
 // with the check-in page, which records the actual visit — the real measure of success.
 
+import { toLatinDigits } from './text';
+
 export interface CheckinSettings {
   /** Issue tickets on RSVP and allow booth check-in */
   enabled: boolean;
@@ -57,7 +59,7 @@ export function newTicketCode(taken: Set<string>): string {
 export function ticketFromScan(text: string): string {
   const t = text.trim();
   const m = t.match(/\/t\/([A-Za-z0-9]{8})(?:[/?#]|$)/);
-  const code = (m ? m[1] : t).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const code = toLatinDigits(m ? m[1] : t).toUpperCase().replace(/[^A-Z0-9]/g, '');
   return TICKET_RE.test(code) ? code : '';
 }
 

@@ -1,6 +1,8 @@
 // SMS notifications: system-wide panel settings (admin "Settings" page, stored on the server)
 // and per-invitation rules (who gets an SMS when a guest confirms attendance).
 
+import { toLatinDigits } from './text';
+
 export type SmsProviderId = 'none' | 'kavenegar' | 'smsir' | 'melipayamak' | 'ippanel' | 'custom';
 
 export const SMS_PROVIDERS: { id: SmsProviderId; label: string; fields: ('apiKey' | 'username' | 'password' | 'sender')[]; help: string }[] = [
@@ -15,6 +17,8 @@ export const SMS_PROVIDERS: { id: SmsProviderId; label: string; fields: ('apiKey
 /** System-wide SMS panel settings (secrets never leave the server unmasked). */
 export interface SmsSettings {
   provider: SmsProviderId;
+  /** Panel the stored key/password belong to (they are not carried over to another panel) */
+  secretsOf?: SmsProviderId;
   apiKey: string;
   username: string;
   password: string;
@@ -107,26 +111,57 @@ export function sanitizeNotify(i: any): NotifySettings {
   };
 }
 
+// Secrets written directly into a custom panel's address or body: "…?apikey=XXXX",
+// "\"password\": \"XXXX\"", "https://user:XXXX@…", or a long random-looking path segment.
+const SECRET_NAME = '[\\w.-]*(?:key|token|pass|pwd|secret|auth|sign)[\\w.-]*';
+const TEMPLATE_SECRETS = [
+  new RegExp(`((?:^|[?&\\n])${SECRET_NAME}=)([^&\\n{}]+)`, 'gi'),
+  new RegExp(`("${SECRET_NAME}"\\s*:\\s*")([^"{}]+)`, 'gi'),
+  /(:\/\/[^/:@\s]*:)([^/@\s{}]+)(?=@)/g,
+  /(\/)((?=[\w%-]*\d)(?=[\w%-]*[a-z])[\w%-]{20,})/gi,
+];
+const maskSecret = (v: string) => (v.length >= 12 ? `${SECRET_MASK}${v.slice(-4)}` : v ? SECRET_MASK : '');
+
+/** Hide secrets inside a URL/body template. */
+const maskTemplate = (t: string) => TEMPLATE_SECRETS.reduce((s, re) => s.replace(re, (m, before: string, value: string) => (value.includes(SECRET_MASK) ? m : before + maskSecret(value))), t);
+
+/** Put the stored secrets back where the admin left the mask untouched. */
+function unmaskTemplate(t: string, stored: string): string {
+  if (!t.includes(SECRET_MASK)) return t;
+  const secrets = TEMPLATE_SECRETS.flatMap(re => [...stored.matchAll(re)].map(m => ({ at: (m.index ?? 0) + m[1].length, value: m[2] }))).sort((a, b) => a.at - b.at);
+  return t.replace(new RegExp(`${SECRET_MASK}[^&\\s"/@{}]{0,4}`, 'g'), masked => {
+    const i = secrets.findIndex(s => maskSecret(s.value) === masked);
+    return i < 0 ? '' : secrets.splice(i, 1)[0].value;
+  });
+}
+
+export type SecretField = 'apiKey' | 'password' | 'headers';
+
 export function sanitizeSmsSettings(i: any, previous: SmsSettings = DEFAULT_SMS_SETTINGS): SmsSettings {
   const d = DEFAULT_SMS_SETTINGS;
   const provider = SMS_PROVIDERS.some(p => p.id === i?.provider) ? (i.provider as SmsProviderId) : d.provider;
-  // Masked/empty secrets mean "keep the stored value".
-  const secret = (v: unknown, prev: string) => (typeof v !== 'string' || v === '' || v.includes(SECRET_MASK) ? prev : v.slice(0, 500));
+  const owner = previous.secretsOf ?? previous.provider;
+  const samePanel = provider === 'none' || owner === 'none' || provider === owner;
+  const cleared = new Set<string>(Array.isArray(i?.clear) ? i.clear : []);
+  // Masked/empty secrets mean "keep the stored value" (unless cleared, or it belongs to another panel).
+  const secret = (v: unknown, prev: string, field: SecretField) =>
+    typeof v === 'string' && v !== '' && !v.includes(SECRET_MASK) ? v.slice(0, 500) : cleared.has(field) || (field !== 'headers' && !samePanel) ? '' : prev;
   const c = i?.custom ?? {};
   return {
     provider,
-    apiKey: secret(i?.apiKey, previous.apiKey),
+    secretsOf: provider === 'none' ? owner : provider,
+    apiKey: secret(i?.apiKey, previous.apiKey, 'apiKey'),
     username: str(i?.username, 200),
-    password: secret(i?.password, previous.password),
+    password: secret(i?.password, previous.password, 'password'),
     sender: str(i?.sender, 40),
     numberFormat: i?.numberFormat === 'intl' ? 'intl' : 'local',
     dailyLimit: Math.min(100_000, Math.max(1, Math.round(Number(i?.dailyLimit) || d.dailyLimit))),
     custom: {
       method: c.method === 'GET' ? 'GET' : 'POST',
-      url: str(c.url, 1000),
-      headers: secret(c.headers, previous.custom.headers),
+      url: unmaskTemplate(str(c.url, 1000), previous.custom.url),
+      headers: secret(c.headers, previous.custom.headers, 'headers'),
       bodyType: c.bodyType === 'form' ? 'form' : 'json',
-      body: str(c.body, 4000),
+      body: unmaskTemplate(str(c.body, 4000), previous.custom.body),
       successText: str(c.successText, 200),
       perRecipient: c.perRecipient !== false,
     },
@@ -135,15 +170,12 @@ export function sanitizeSmsSettings(i: any, previous: SmsSettings = DEFAULT_SMS_
 
 /** Settings as shown in the admin UI: secrets masked. */
 export function maskSmsSettings(s: SmsSettings): SmsSettings {
-  const mask = (v: string) => (v ? `${SECRET_MASK}${v.slice(-4)}` : '');
-  return { ...s, apiKey: mask(s.apiKey), password: mask(s.password), custom: { ...s.custom, headers: s.custom.headers ? `${SECRET_MASK} (ذخیره‌شده)` : '' } };
+  return { ...s, apiKey: maskSecret(s.apiKey), password: maskSecret(s.password), custom: { ...s.custom, url: maskTemplate(s.custom.url), body: maskTemplate(s.custom.body), headers: s.custom.headers ? `${SECRET_MASK} (ذخیره‌شده)` : '' } };
 }
-
-const toLatin = (s: string) => s.replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
 
 /** Iranian mobile in the panel's format, or '' if the number isn't a mobile number. */
 export function formatMobile(raw: string, format: 'local' | 'intl'): string {
-  let d = toLatin(raw).replace(/[^\d]/g, '');
+  let d = toLatinDigits(raw).replace(/[^\d]/g, '');
   if (d.startsWith('0098')) d = d.slice(4);
   else if (d.startsWith('98')) d = d.slice(2);
   else if (d.startsWith('0')) d = d.slice(1);
@@ -157,3 +189,6 @@ export function parseNumbers(text: string, format: 'local' | 'intl'): string[] {
 
 export const renderTemplate = (template: string, vars: Record<string, string>) =>
   template.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? vars[k] : m)).replace(/\n{3,}/g, '\n\n').trim();
+
+/** How many SMS a text is billed as: 70 characters fit in one Persian SMS, 67 in each part of a longer one. */
+export const smsParts = (text: string) => (text.length <= 70 ? 1 : Math.ceil(text.length / 67));

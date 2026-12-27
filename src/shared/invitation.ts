@@ -4,6 +4,8 @@
 // e.g. "uploads/abc.webp" or "background-music.mp3", so invitations keep working if the app is
 // moved (e.g. served from https://studio.asvashop.com/in/).
 
+import { isRealDate, toLatinDigits } from './text';
+
 export interface InvitationConfig {
   /** Public link id: <base>/<slug> */
   slug: string;
@@ -261,29 +263,29 @@ export const SUGGESTIONS = {
 
 /** Replace {company} / {event} / {guest} placeholders in user-written text. */
 export function fillPlaceholders(text: string, c: InvitationConfig, guest = '', rep = ''): string {
-  return text
-    .replaceAll('{company}', c.company.name)
-    .replaceAll('{event}', c.event.title)
-    .replaceAll('{guest}', guest)
-    .replaceAll('{rep}', rep || c.company.name); // no rep link -> the company itself invites
+  // One pass with a function: names may contain "$&" or even "{event}" without side effects.
+  const values: Record<string, string> = { company: c.company.name, event: c.event.title, guest, rep: rep || c.company.name /* no rep link -> the company itself invites */ };
+  return text.replace(/\{(company|event|guest|rep)\}/g, (_, k: string) => values[k]);
 }
 
 /** Turn literal names back into placeholders (used when copying an invitation). */
 function toPlaceholders(text: string, company: string, event: string): string {
+  // Whole names only: a company called "آب" must not change the word "آبان". (The pattern is
+  // built at run time because older Safari versions can't even parse a lookbehind literal.)
+  const whole = (name: string) => new RegExp(`(?<![\\p{L}\\p{M}\\p{N}\\u200c])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{M}\\p{N}\\u200c])`, 'gu');
   let t = text;
-  if (event.trim().length > 2) t = t.replaceAll(event.trim(), '{event}');
-  if (company.trim().length > 1) t = t.replaceAll(company.trim(), '{company}');
+  if (event.trim().length > 2) t = t.replace(whole(event.trim()), '{event}');
+  if (company.trim().length > 1) t = t.replace(whole(company.trim()), '{company}');
   return t;
 }
 
 // ---------- contact ----------
 
-const faToLatinDigits = (s: string) => s.replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /** International-ish phone for tel:/wa.me links: Iranian 09xx… becomes 989xx… */
 export function normalizePhone(raw: string, forWhatsapp = false): string {
-  let d = faToLatinDigits(raw).replace(/[^\d+]/g, '');
+  let d = toLatinDigits(raw).replace(/[^\d+]/g, '');
   if (d.startsWith('+')) d = d.slice(1);
   if (d.startsWith('00')) d = d.slice(2);
   if (forWhatsapp && d.startsWith('0')) d = `98${d.slice(1)}`;
@@ -300,7 +302,7 @@ export interface ContactLink {
 export function contactLinks(c: ContactInfo): ContactLink[] {
   const out: ContactLink[] = [];
   const phone = normalizePhone(c.phone);
-  if (phone) out.push({ kind: 'phone', href: `tel:${c.phone.trim().startsWith('+') ? '+' : ''}${phone}`, label: faToLatinDigits(c.phone.trim()) });
+  if (phone) out.push({ kind: 'phone', href: `tel:${c.phone.trim().startsWith('+') ? '+' : ''}${phone}`, label: toLatinDigits(c.phone.trim()) });
   const wa = normalizePhone(c.whatsapp, true);
   if (wa) out.push({ kind: 'whatsapp', href: `https://wa.me/${wa}`, label: 'WhatsApp' });
   if (EMAIL_RE.test(c.email.trim())) out.push({ kind: 'email', href: `mailto:${c.email.trim()}`, label: c.email.trim() });
@@ -476,7 +478,9 @@ export function isFilled(c: InvitationConfig, key: ItemKey): boolean {
 }
 
 export const isShown = (c: InvitationConfig, key: ItemKey): boolean =>
-  !c.hidden?.[key] && !(key === 'mapUrl' && c.hidden?.location); // no location row -> no map link either
+  !c.hidden?.[key] &&
+  !(key === 'mapUrl' && c.hidden?.location) && // no location row -> no map link either
+  !(key === 'calendar' && c.hidden?.date); // a calendar entry would give the hidden date away
 /** Shown on the invitation but has no content yet. */
 export const isMissing = (c: InvitationConfig, key: ItemKey) => isShown(c, key) && !isFilled(c, key);
 
@@ -485,7 +489,6 @@ export const isMissing = (c: InvitationConfig, key: ItemKey) => isShown(c, key) 
 export const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])$/;
 export const RESERVED_SLUGS = new Set(['api', 'uploads', 'assets', 'builder', 'preview', 'rep', 'settings', 'checkin', 't', 'en', 'fa', 'admin', 'new', 'edit', 'static', 'i', 'in', 'login', 'src', 'node_modules']);
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 /** Base-relative asset paths we serve ourselves: uploads/<file> or a top-level preset file. */
 const ASSET_RE = /^(?:uploads\/)?[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -562,8 +565,8 @@ export function sanitizeInvitation(input: any): InvitationConfig {
       title: str(i.event?.title, '', LIMITS.short),
       logo: safeAsset(i.event?.logo),
       welcomeText: str(i.event?.welcomeText, '', LIMITS.text),
-      startDate: DATE_RE.test(i.event?.startDate) ? i.event.startDate : '',
-      endDate: DATE_RE.test(i.event?.endDate) ? i.event.endDate : '',
+      startDate: isRealDate(i.event?.startDate) ? i.event.startDate : '',
+      endDate: isRealDate(i.event?.endDate) ? i.event.endDate : '',
       startTime: TIME_RE.test(i.event?.startTime) ? i.event.startTime : '',
       endTime: TIME_RE.test(i.event?.endTime) ? i.event.endTime : '',
       timezone: tz,
@@ -641,12 +644,50 @@ export function sanitizeInvitation(input: any): InvitationConfig {
   };
 }
 
-/** The version guests see: invalid links dropped (only ever called on validated data). */
+/**
+ * The version guests see: invalid links dropped, and everything marked "don't show" removed
+ * from the data itself – a guest could otherwise still read it in the page's network traffic.
+ */
 export function publicVersion(c: InvitationConfig): InvitationConfig {
+  const show = (key: ItemKey, value: string) => (isShown(c, key) ? value : '');
+  const { company, event, texts, media, en } = c;
   return {
     ...c,
-    event: { ...c.event, mapUrl: safeUrl(c.event.mapUrl), boothMapUrl: safeUrl(c.event.boothMapUrl) },
-    footer: { ...c.footer, url: safeUrl(c.footer.url) },
+    company: { ...company, logo: show('logo', company.logo), icon: show('icon', company.icon), tagline: show('tagline', company.tagline) },
+    event: {
+      ...event,
+      badge: show('badge', event.badge),
+      logo: show('eventLogo', event.logo),
+      welcomeText: show('welcomeText', event.welcomeText),
+      startDate: show('date', event.startDate),
+      endDate: show('date', event.endDate),
+      dateLabel: show('date', event.dateLabel),
+      startTime: show('time', event.startTime),
+      endTime: show('time', event.endTime),
+      timeLabel: show('time', event.timeLabel),
+      location: show('location', event.location),
+      mapUrl: show('mapUrl', safeUrl(event.mapUrl)),
+      booth: show('booth', event.booth),
+      boothMapUrl: show('boothMap', safeUrl(event.boothMapUrl)),
+    },
+    texts: { ...texts, letter: show('letter', texts.letter), shareText: show('share', texts.shareText) },
+    contact: isShown(c, 'contact') ? c.contact : { phone: '', whatsapp: '', email: '', website: '', instagram: '', telegram: '' },
+    en: en.enabled
+      ? {
+          ...en,
+          tagline: show('tagline', en.tagline),
+          badge: show('badge', en.badge),
+          welcomeText: show('welcomeText', en.welcomeText),
+          letter: show('letter', en.letter),
+          location: show('location', en.location),
+          booth: show('booth', en.booth),
+          dateLabel: show('date', en.dateLabel),
+          timeLabel: show('time', en.timeLabel),
+          shareText: show('share', en.shareText),
+        }
+      : blankInvitation().en, // unfinished translation: not public yet
+    media: { ...media, video: show('video', media.video), videoPoster: show('video', media.videoPoster), music: show('music', media.music) },
+    footer: c.footer.show ? { ...c.footer, url: safeUrl(c.footer.url) } : { show: false, text: '', subText: '', url: '' },
   };
 }
 

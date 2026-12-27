@@ -8,6 +8,8 @@ export interface SmsResult {
   ok: boolean;
   status: number;
   detail: string;
+  /** Recipients the panel did not accept (when some of them were served); absent = all of them */
+  failedTo?: string[];
 }
 
 const TIMEOUT_MS = 15_000;
@@ -52,11 +54,16 @@ function fill(template: string, vars: Record<string, string>, escape: 'url' | 'j
   });
 }
 
+const errorDetail = (e: any) => (e?.name === 'AbortError' ? 'پنل پیامک پاسخ نداد (زمان انتظار تمام شد).' : `خطای ارتباط: ${short(String(e?.message ?? e))}`);
+
 async function sendCustom(s: SmsSettings, to: string[], message: string): Promise<SmsResult> {
   const c = s.custom;
   if (!/^https?:\/\//i.test(c.url)) return { ok: false, status: 0, detail: 'آدرس وب‌سرویس پنل وارد نشده است.' };
   const batches = c.perRecipient ? to.map(t => [t]) : [to];
   let last: SmsResult = { ok: false, status: 0, detail: '' };
+  let failure: SmsResult | null = null;
+  const failedTo: string[] = [];
+  // One recipient failing must not stop the others, and only the failed ones are retried.
   for (const batch of batches) {
     const vars = { to: batch.join(','), message, sender: s.sender };
     const url = fill(c.url, vars, 'url');
@@ -72,12 +79,19 @@ async function sendCustom(s: SmsSettings, to: string[], message: string): Promis
         headers['Content-Type'] ??= 'application/x-www-form-urlencoded';
       }
     }
-    const r = await http(url, { method: c.method, headers, body });
-    const ok = r.status >= 200 && r.status < 300 && (!c.successText || r.text.includes(c.successText));
-    last = { ok, status: r.status, detail: short(r.text) };
-    if (!ok) return last;
+    try {
+      const r = await http(url, { method: c.method, headers, body });
+      const ok = r.status >= 200 && r.status < 300 && (!c.successText || r.text.includes(c.successText));
+      last = { ok, status: r.status, detail: short(r.text) || (ok ? '' : `HTTP ${r.status}`) };
+    } catch (e) {
+      last = { ok: false, status: 0, detail: errorDetail(e) };
+    }
+    if (!last.ok) {
+      failure = last;
+      failedTo.push(...batch);
+    }
   }
-  return last;
+  return failure ? { ...failure, failedTo } : last;
 }
 
 export async function sendSms(s: SmsSettings, to: string[], message: string): Promise<SmsResult> {
@@ -125,7 +139,7 @@ export async function sendSms(s: SmsSettings, to: string[], message: string): Pr
       default:
         return { ok: false, status: 0, detail: 'پنل پیامک تنظیم نشده است.' };
     }
-  } catch (e: any) {
-    return { ok: false, status: 0, detail: e?.name === 'AbortError' ? 'پنل پیامک پاسخ نداد (زمان انتظار تمام شد).' : `خطای ارتباط: ${short(String(e?.message ?? e))}` };
+  } catch (e) {
+    return { ok: false, status: 0, detail: errorDetail(e) };
   }
 }

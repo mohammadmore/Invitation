@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { BarChart3, Copy, Loader2 } from 'lucide-react';
-import { api, type RepReport } from '../lib/api';
+import { BarChart3, CircleCheck, Copy, Loader2 } from 'lucide-react';
+import { api, ApiError, type RepReport } from '../lib/api';
+import { decodeSafe, useCopy } from '../lib/browser';
 import { linkUrl } from '../lib/paths';
 import { hideSplash } from '../lib/splash';
 import { ColorModeToggle, useAdminTheme } from '../lib/adminTheme';
@@ -12,26 +13,32 @@ import { Section } from '../builder/ui';
 /** A sales rep's own read-only report: their links, visits and attendance confirmations. */
 export default function RepReportPage({ id }: { id: string }) {
   const [report, setReport] = useState<RepReport | null>(null);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<'denied' | 'network' | null>(null);
+  const { copy, copied, label } = useCopy();
   // Glass in the invitation's own palette
   const { style: palette } = useAdminTheme(report?.theme);
   const repId = new URLSearchParams(window.location.search).get('rep') || '';
-  const token = decodeURIComponent(window.location.hash.slice(1));
+  const token = decodeSafe(window.location.hash.slice(1));
 
   useEffect(() => {
     document.title = 'گزارش کارشناس';
     api
       .repReport(id, repId, token)
       .then(setReport)
-      .catch(() => setError(true))
+      .catch(e => setError(e instanceof ApiError && e.status === 404 ? 'denied' : 'network'))
       .finally(hideSplash);
   }, [id, repId, token]);
 
   if (error) {
     return (
       <div className="min-h-[100dvh] flex flex-col items-center justify-center gap-2 admin-bg p-6 text-center">
-        <p className="text-xl font-black text-slate-900">گزارش در دسترس نیست</p>
-        <p className="text-slate-500 text-sm">لینک را بررسی کنید یا از مدیر لینک جدید بگیرید.</p>
+        <p className="text-xl font-black text-slate-900">{error === 'denied' ? 'گزارش در دسترس نیست' : 'ارتباط برقرار نشد'}</p>
+        <p className="text-slate-500 text-sm">{error === 'denied' ? 'لینک را بررسی کنید یا از مدیر لینک جدید بگیرید.' : 'اتصال اینترنت را بررسی کنید.'}</p>
+        {error === 'network' && (
+          <button onClick={() => window.location.reload()} className="mt-2 rounded-xl btn-ad text-white font-bold px-4 py-2">
+            تلاش دوباره
+          </button>
+        )}
       </div>
     );
   }
@@ -72,8 +79,9 @@ export default function RepReportPage({ id }: { id: string }) {
                     <span dir="ltr" className="text-xs font-mono text-slate-600">
                       {linkUrl(report.slug, l.code)}
                     </span>
-                    <button onClick={() => navigator.clipboard.writeText(linkUrl(report.slug, l.code)).catch(() => {})} className="p-1.5 rounded-lg border border-slate-300" aria-label="کپی">
-                      <Copy className="w-3.5 h-3.5" />
+                    <button onClick={() => copy(linkUrl(report.slug, l.code), l.code)} className="inline-flex items-center gap-1 p-1.5 rounded-lg border border-slate-300 text-[11px] font-bold" aria-label="کپی">
+                      {copied(l.code) ? <CircleCheck className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                      {label('', l.code)}
                     </button>
                   </>
                 )}

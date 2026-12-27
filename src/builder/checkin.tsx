@@ -1,56 +1,33 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { Download, KeyRound, ScanLine, TriangleAlert } from 'lucide-react';
 import { api } from '../lib/api';
+import { useCopy } from '../lib/browser';
 import { checkinUrl } from '../lib/paths';
 import { DEFAULT_ARRIVAL_TEMPLATE, DEFAULT_TICKET_TEMPLATE, type CheckinSettings } from '../shared/checkin';
+import { LiveConflict, LiveStatus, LoadFailed, useLiveSettings } from './liveSettings';
 import { Field, Section, TextArea, Toggle } from './ui';
 
 /** Booth check-in options (live): tickets, staff scanner link, arrival SMS. */
 export default function CheckinSection({ recordId, rsvpEnabled }: { recordId: string; rsvpEnabled: boolean }) {
-  const [c, setC] = useState<CheckinSettings | null>(null);
-  const [state, setState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
-  const [copied, setCopied] = useState(false);
-  const lastSaved = useRef('');
+  const live = useLiveSettings<CheckinSettings>({
+    load: () => api.checkinSettings(recordId),
+    save: (c, rev, force) => api.saveCheckinSettings(recordId, c, rev, { force }),
+  });
+  const clip = useCopy();
+  const [linkError, setLinkError] = useState('');
+  const c = live.value;
 
-  useEffect(() => {
-    api
-      .checkinSettings(recordId)
-      .then(s => {
-        lastSaved.current = JSON.stringify(s);
-        setC(s);
-      })
-      .catch(() => {});
-  }, [recordId]);
-
-  useEffect(() => {
-    if (!c || JSON.stringify(c) === lastSaved.current) return;
-    setState('saving');
-    const t = window.setTimeout(() => {
-      api
-        .saveCheckinSettings(recordId, c)
-        .then(s => {
-          lastSaved.current = JSON.stringify(s);
-          setState('saved');
-        })
-        .catch(() => setState('error'));
-    }, 700);
-    return () => window.clearTimeout(t);
-  }, [c, recordId]);
-
-  if (!c) return null;
-  const set = (patch: Partial<CheckinSettings>) => setC(x => (x ? { ...x, ...patch } : x));
+  if (!c) return live.loadError ? <LoadFailed message={`تنظیمات ثبت حضور بارگذاری نشد: ${live.loadError}`} onRetry={live.reload} /> : null;
+  const set = (patch: Partial<CheckinSettings>) => live.update(x => ({ ...x, ...patch }));
   const staffLink = checkinUrl(recordId, c.staffToken);
 
   return (
     <Section title="ثبت حضور واقعی در غرفه (QR)" description="هر مهمانی که اعلام حضور کند یک بلیت با QR می‌گیرد؛ متصدی غرفه با گوشی آن را اسکن می‌کند. این‌طوری معلوم می‌شود از هر لینک و کارشناس چند نفر واقعاً به غرفه آمده‌اند.">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Toggle checked={c.enabled} onChange={enabled => set({ enabled })} label="بلیت و ثبت حضور در غرفه فعال باشد" />
-        <span className="text-[11px] font-bold">
-          {state === 'saving' && <span className="text-slate-500">در حال ذخیره…</span>}
-          {state === 'saved' && <span className="text-emerald-600">ذخیره شد — بلافاصله اعمال می‌شود</span>}
-          {state === 'error' && <span className="text-rose-600">ذخیره نشد</span>}
-        </span>
+        <LiveStatus live={live} />
       </div>
+      <LiveConflict live={live} />
 
       {c.enabled && (
         <>
@@ -68,14 +45,10 @@ export default function CheckinSection({ recordId, rsvpEnabled }: { recordId: st
               <input dir="ltr" readOnly value={staffLink} onFocus={e => e.target.select()} className="flex-1 min-w-[200px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-mono" />
               <button
                 type="button"
-                onClick={async () => {
-                  await navigator.clipboard.writeText(staffLink).catch(() => {});
-                  setCopied(true);
-                  window.setTimeout(() => setCopied(false), 1500);
-                }}
+                onClick={() => clip.copy(staffLink)}
                 className="rounded-xl btn-ink text-xs font-bold px-3 py-2"
               >
-                {copied ? 'کپی شد' : 'کپی'}
+                {clip.label('کپی')}
               </button>
               <button
                 type="button"
@@ -94,15 +67,24 @@ export default function CheckinSection({ recordId, rsvpEnabled }: { recordId: st
                 type="button"
                 onClick={async () => {
                   if (!confirm('لینک جدید ساخته شود؟ لینک قبلی روی گوشی متصدیان دیگر کار نمی‌کند.')) return;
-                  const s = await api.saveCheckinSettings(recordId, c, true);
-                  lastSaved.current = JSON.stringify(s);
-                  setC(s);
+                  setLinkError('');
+                  try {
+                    if (!(await live.flush())) return;
+                    live.adopt(await api.saveCheckinSettings(recordId, c, live.rev.current, { renewToken: true }));
+                  } catch (e) {
+                    setLinkError(`لینک جدید ساخته نشد: ${(e as Error).message}`);
+                  }
                 }}
                 className="inline-flex items-center gap-1 rounded-xl border border-slate-300 text-xs font-bold px-3 py-2"
               >
                 <KeyRound className="w-3.5 h-3.5" /> لینک جدید
               </button>
             </div>
+            {linkError && (
+              <p role="alert" className="text-xs font-bold text-rose-600">
+                {linkError}
+              </p>
+            )}
           </div>
 
           <Toggle checked={c.smsTicket} onChange={smsTicket => set({ smsTicket })} label="ارسال لینک بلیت با پیامک به مهمان (اگر شماره موبایل داده باشد)" />

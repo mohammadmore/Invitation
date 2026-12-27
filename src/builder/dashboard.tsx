@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { ArrowDownUp, BarChart3, Download, Trophy } from 'lucide-react';
 import type { DayCounters, Stats } from '../lib/api';
-import { channelLabel, type Rep, type TrackedLink } from '../shared/tracking';
+import { channelLabel, repOfLinkOn, tehranDay, type Rep, type TrackedLink } from '../shared/tracking';
 import { toCsv } from './panels';
 
 const fa = (n: number) => n.toLocaleString('fa-IR');
@@ -31,6 +31,16 @@ function sum(perDay: Record<string, DayCounters> | undefined, days: Set<string> 
   for (const [day, c] of Object.entries(perDay)) if (!days || days.has(day)) n += c[type] ?? 0;
   return n;
 }
+
+/** Every day from `from` to `to` (YYYY-MM-DD, inclusive) – also the ones without any visit. */
+function daysBetween(from: string, to: string): string[] {
+  const out: string[] = [];
+  for (let t = Date.parse(`${from}T12:00:00Z`); t <= Date.parse(`${to}T12:00:00Z`) && out.length < 3700; t += 86_400_000) out.push(new Date(t).toISOString().slice(0, 10));
+  return out;
+}
+
+/** Days shown in the trend chart at most */
+const TREND_DAYS = 30;
 
 function downloadCsv(name: string, text: string) {
   const url = URL.createObjectURL(new Blob(['﻿' + text], { type: 'text/csv;charset=utf-8' }));
@@ -68,10 +78,10 @@ export default function Dashboard({
   const allDays = useMemo(() => Object.keys(stats.days).sort(), [stats]);
   const daySet = useMemo(() => {
     if (range === 'all') return null;
-    const n = Number(range);
-    const from = new Date(Date.now() - (n - 1) * 86_400_000).toISOString().slice(0, 10);
-    return new Set(allDays.filter(d => d >= from));
-  }, [range, allDays]);
+    // Visits are counted per Tehran day, so "today" is Tehran's today (not UTC's, which starts 3½ hours later).
+    const today = tehranDay();
+    return new Set(daysBetween(new Date(Date.parse(`${today}T12:00:00Z`) - (Number(range) - 1) * 86_400_000).toISOString().slice(0, 10), today));
+  }, [range]);
 
   // ---- summary (scope: admin = whole invitation, rep = only their links)
   const total = (type: string) => (scope === 'rep' ? Object.values(stats.links).reduce((n, perDay) => n + sum(perDay, daySet, type), 0) : sum(stats.days, daySet, type));
@@ -114,11 +124,33 @@ export default function Dashboard({
   const rows: Row[] = useMemo(() => {
     if (groupBy === 'link') return linkRows;
     const groups = new Map<string, Row>();
+    const repLabel = (id: string) => (id ? repName(id) || 'کارشناس حذف‌شده' : 'بدون کارشناس (شرکت)');
+    if (groupBy === 'rep') {
+      // Day by day: a link that moved to another rep keeps its earlier visits with the earlier one.
+      const groupOf = (id: string) => {
+        const key = id || '-';
+        if (!groups.has(key)) groups.set(key, { key, label: repLabel(id), sub: '', view: 0, unique: 0, enter: 0, actions: 0, rsvp: 0, checkin: 0 });
+        return groups.get(key)!;
+      };
+      for (const r of linkRows) {
+        const link = links.find(l => l.code === r.key.replace(/\+ref$/, ''));
+        groupOf(r.repId);
+        for (const [day, c] of Object.entries(stats.links[r.key] ?? {})) {
+          if (daySet && !daySet.has(day)) continue;
+          const g = groupOf(link ? repOfLinkOn(link, day) : '');
+          g.view += c.view ?? 0;
+          g.unique += c.linkUnique ?? 0;
+          g.enter += c.enter ?? 0;
+          g.actions += ACTIONS.reduce((n, a) => n + (c[a] ?? 0), 0);
+          g.rsvp += c.rsvp ?? 0;
+          g.checkin += c.checkin ?? 0;
+        }
+      }
+      return [...groups.values()];
+    }
     for (const r of linkRows) {
       const [key, label] =
-        groupBy === 'rep'
-          ? [r.repId || '-', r.repId ? repName(r.repId) || 'کارشناس حذف‌شده' : 'بدون کارشناس (شرکت)']
-          : groupBy === 'channel'
+        groupBy === 'channel'
             ? [r.channel || '-', r.channel ? channelLabel(r.channel) : 'لینک اصلی']
             : [r.referral ? 'ref' : 'direct', r.referral ? 'ارجاع (اشتراک مهمانان)' : 'مستقیم از لینک'];
       const g = groups.get(key) ?? { key, label, sub: '', view: 0, unique: 0, enter: 0, actions: 0, rsvp: 0, checkin: 0 };
@@ -131,7 +163,7 @@ export default function Dashboard({
       groups.set(key, g);
     }
     return [...groups.values()];
-  }, [linkRows, groupBy]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [linkRows, groupBy, stats, links, daySet, reps]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const conv = (r: Row) => (r.unique ? r.rsvp / r.unique : 0);
   const sorted = [...rows].sort((a, b) => {
@@ -141,10 +173,11 @@ export default function Dashboard({
     return sort.desc ? -cmp : cmp;
   });
   // Best conversion among rows with enough visitors to mean something.
-  const best = rows.filter(r => r.unique >= 5).sort((a, b) => conv(b) - conv(a))[0];
+  const best = rows.filter(r => r.unique >= 5 && r.rsvp > 0).sort((a, b) => conv(b) - conv(a) || b.unique - a.unique)[0];
 
   // ---- daily trend (whole scope, or the selected row when grouping by link)
-  const trendDays = (daySet ? allDays.filter(d => daySet.has(d)) : allDays).slice(-30);
+  const trendAll = daySet ? [...daySet] : allDays.length ? daysBetween(allDays[0], allDays[allDays.length - 1]) : [];
+  const trendDays = trendAll.slice(-TREND_DAYS);
   const trendOf = (day: string) => {
     if (selected && groupBy === 'link') return stats.links[selected]?.[day]?.view ?? 0;
     if (scope === 'rep') return Object.values(stats.links).reduce((n, per) => n + (per[day]?.view ?? 0), 0);
@@ -155,10 +188,12 @@ export default function Dashboard({
 
   const utmRows = Object.entries(stats.utm || {}).map(([k, c]) => ({ k, view: c.view ?? 0, unique: c.linkUnique ?? 0, rsvp: c.rsvp ?? 0 }));
 
-  if (!views && !rsvp && linkRows.every(r => !r.view)) {
+  // (Any activity counts: at some events everything is registered at the booth, without a single visit.)
+  const anything = scope === 'rep' ? Object.values(stats.links).some(d => Object.keys(d).length) : allDays.some(d => Object.values(stats.days[d]).some(n => n > 0));
+  if (!anything) {
     return (
       <p className="text-sm text-slate-400 flex items-center gap-2">
-        <BarChart3 className="w-4 h-4" /> هنوز بازدیدی ثبت نشده است.
+        <BarChart3 className="w-4 h-4" /> هنوز آماری ثبت نشده است.
       </p>
     );
   }
@@ -223,7 +258,7 @@ export default function Dashboard({
           <div key={label} className="flex items-center gap-2 text-xs">
             <span className="w-44 shrink-0 font-bold text-slate-600">{label}</span>
             <div className="flex-1 h-5 rounded-lg bg-slate-100 overflow-hidden">
-              <div className="h-full rounded-lg btn-ad" style={{ width: `${(n / Math.max(1, views)) * 100}%` }} />
+              <div className="h-full rounded-lg btn-ad" style={{ width: `${Math.min(100, (n / Math.max(1, ...funnel.map(f => f[1]))) * 100)}%` }} />
             </div>
             <span className="w-24 shrink-0 tabular-nums font-bold text-slate-700">
               {fa(n)} <span className="text-slate-400 font-medium">{label === 'بازدید' ? '' : pct(n, unique)}</span>
@@ -360,6 +395,7 @@ export default function Dashboard({
         <div>
           <p className="text-xs font-black text-slate-600 mb-2">
             بازدید روزانه {selected ? `— ${linkRows.find(r => r.key === selected)?.label}` : ''}
+            {trendAll.length > trendDays.length && <span className="font-medium text-slate-400"> ({fa(TREND_DAYS)} روز آخر)</span>}
             {eventDates?.start && <span className="font-medium text-slate-400"> (ستون‌های سبز: روزهای برگزاری)</span>}
           </p>
           <div className="flex items-end gap-1 h-28" dir="ltr">

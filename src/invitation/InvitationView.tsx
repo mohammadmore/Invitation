@@ -8,7 +8,11 @@ import { repVcardContent, vcardContent } from '../shared/vcard';
 import type { PublicLinkInfo } from '../shared/tracking';
 import { strings } from './i18n';
 import { themeColors } from '../shared/color';
+import CountInput from '../lib/CountInput';
+import { copyText, useDialog } from '../lib/browser';
 import { apiUrl, asset } from '../lib/paths';
+import { local } from '../lib/storage';
+import { randomToken, repContact } from '../shared/tracking';
 
 const InstagramIcon = ({ className }: { className?: string }) => (
   <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
@@ -42,23 +46,6 @@ const volumeSettable = (() => {
   a.volume = 0.5;
   return a.volume === 0.5;
 })();
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
-  }
-}
 
 const hideOnError = (e: React.SyntheticEvent<HTMLImageElement>) => (e.currentTarget.style.visibility = 'hidden');
 
@@ -94,6 +81,8 @@ export interface InvitationViewProps {
   onRsvp?: (data: RsvpData) => Promise<string | void>;
   /** URL of a ticket page for a code (published invitations) */
   ticketUrlOf?: (code: string) => string;
+  /** Decided by the server for published invitations (the dates may be hidden there) */
+  ended?: boolean;
   /** Tracked link this page was opened with (multi-link mode) */
   link?: PublicLinkInfo | null;
   /** Show the "your sales rep" card on rep links */
@@ -110,6 +99,8 @@ export interface RsvpData {
   count: number;
   guest: string;
   lang: Lang;
+  /** Same for every attempt to send one form, so a retry never registers the guest twice */
+  rid: string;
 }
 
 const CONTACT_ICONS: Record<ContactLink['kind'], React.ComponentType<{ className?: string }>> = {
@@ -160,6 +151,7 @@ export default function InvitationView({
   repCard = true,
   showCompanyContact = true,
   ticketUrlOf,
+  ended: endedOnServer,
 }: InvitationViewProps) {
   const rep = repCard ? (link?.rep ?? null) : null;
   const repName = link?.rep?.name ?? '';
@@ -183,10 +175,10 @@ export default function InvitationView({
   const lowData = useMemo(() => !embedded && typeof navigator !== 'undefined' && prefersLowData(), [embedded]);
   const rsvpKey = `rsvp-done:${config.slug}`;
   const [rsvpOpen, setRsvpOpen] = useState(false);
-  const [rsvpDone, setRsvpDone] = useState(() => !embedded && typeof localStorage !== 'undefined' && !!localStorage.getItem(rsvpKey));
+  const [rsvpDone, setRsvpDone] = useState(() => !embedded && !!local.get(rsvpKey));
   /** Booth ticket received after RSVP (kept on this device) */
   const ticketKey = `ticket:${config.slug}`;
-  const [ticket, setTicket] = useState(() => (!embedded && typeof localStorage !== 'undefined' ? localStorage.getItem(ticketKey) || '' : ''));
+  const [ticket, setTicket] = useState(() => (!embedded && local.get(ticketKey)) || '');
   const [ticketOpen, setTicketOpen] = useState(false);
   const hasMap = ready('boothMap');
   const [step, setStep] = useState(1);
@@ -201,7 +193,7 @@ export default function InvitationView({
   const depthRef = useRef(0);
   const toastTimer = useRef<number | undefined>(undefined);
   const isInApp = useMemo(() => !embedded && typeof navigator !== 'undefined' && IN_APP_RE.test(navigator.userAgent), [embedded]);
-  const ended = useMemo(() => eventEnded(config), [config]);
+  const ended = useMemo(() => endedOnServer ?? eventEnded(config), [endedOnServer, config]);
 
   // ---------- navigation (browser back button walks back through the steps) ----------
   const goTo = useCallback(
@@ -375,7 +367,12 @@ export default function InvitationView({
     return `data:text/calendar;charset=utf-8,${encodeURIComponent(icsContent(config, lang))}`;
   }, [config, calendarReady, live, lang]);
   const contacts = useMemo(() => contactLinks(config.contact), [config.contact]);
-  const repContacts = useMemo(() => (rep ? contactLinks({ phone: rep.phone, whatsapp: rep.whatsapp, email: rep.email, website: '', instagram: '', telegram: '' }) : []), [rep]);
+  const repContacts = useMemo(() => {
+    if (!rep) return [];
+    // Fields the rep left empty come from the company (as in the saved contact) – unless that is hidden.
+    const own = { phone: rep.phone, whatsapp: rep.whatsapp, email: rep.email };
+    return contactLinks({ ...(isShown(config, 'contact') ? repContact(own, config.contact) : own), website: '', instagram: '', telegram: '' });
+  }, [rep, config]);
   const repVcardUrl = useMemo(() => {
     if (!rep) return '';
     if (live && link) return apiUrl(`invitations/${config.slug}/vcard?link=${link.code}&lang=${lang}`);
@@ -463,7 +460,7 @@ export default function InvitationView({
           )}
         </div>
       )}
-      <iframe src={boothMapUrl} onLoad={() => setMapState('loaded')} className="w-full h-full border-0 absolute inset-0" title={T.mapTitle} allow="fullscreen; accelerometer; gyroscope" />
+      <iframe src={boothMapUrl} onLoad={() => setMapState('loaded')} className="w-full h-full border-0 absolute inset-0" title={T.mapTitle} allow="fullscreen; accelerometer; gyroscope" referrerPolicy="no-referrer-when-downgrade" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox" />
       {/* Many sites refuse to be framed – always offer a way out. */}
       <a
         href={boothMapUrl}
@@ -920,11 +917,11 @@ export default function InvitationView({
                 return;
               }
               const code = await onRsvp(data);
-              localStorage.setItem(rsvpKey, '1');
+              local.set(rsvpKey, '1');
               setRsvpDone(true);
               setRsvpOpen(false);
               if (code) {
-                localStorage.setItem(ticketKey, code);
+                local.set(ticketKey, code);
                 setTicket(code);
                 setTicketOpen(true);
               } else showToast(T.thanks);
@@ -969,6 +966,8 @@ function RsvpForm({
   const [count, setCount] = useState(1);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [rid] = useState(randomToken);
+  const dialog = useDialog<HTMLFormElement>(onClose);
   const input = 'w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-slate-900 outline-none focus:border-(--c-accent) text-sm';
 
   async function submit(e: React.FormEvent) {
@@ -977,9 +976,10 @@ function RsvpForm({
     setBusy(true);
     setError('');
     try {
-      await onSubmit({ name: name.trim(), phone: phone.trim(), org: org.trim(), day, count, guest: guestName, lang });
-    } catch {
-      setError(T.sendFailed);
+      await onSubmit({ name: name.trim(), phone: phone.trim(), org: org.trim(), day, count, guest: guestName, lang, rid });
+    } catch (e) {
+      const { code, status } = e as { code?: string; status?: number };
+      setError((code && T.rsvpErrors[code as keyof typeof T.rsvpErrors]) || (status === 429 ? T.tooMany : status === 0 ? T.offline : T.sendFailed));
     } finally {
       setBusy(false);
     }
@@ -994,11 +994,13 @@ function RsvpForm({
       onClick={onClose}
     >
       <motion.form
+        {...dialog}
+        aria-label={T.rsvpTitle}
         initial={{ y: 40 }}
         animate={{ y: 0 }}
         onSubmit={submit}
         onClick={e => e.stopPropagation()}
-        className="w-full max-w-sm bg-white rounded-3xl shadow-2xl p-5 space-y-3 text-slate-800 max-h-[90%] overflow-y-auto"
+        className="outline-none w-full max-w-sm bg-white rounded-3xl shadow-2xl p-5 space-y-3 text-slate-800 max-h-[90%] overflow-y-auto"
       >
         <div className="flex items-center justify-between">
           <h2 className="font-black text-lg text-(--c-primary-ink)">{T.rsvpTitle}</h2>
@@ -1038,11 +1040,15 @@ function RsvpForm({
           )}
           <label className={`block text-xs font-bold text-slate-600 ${days.length > 1 ? '' : 'col-span-2'}`}>
             {T.count}
-            <input type="number" min={1} max={20} value={count} onChange={e => setCount(Math.min(20, Math.max(1, Number(e.target.value) || 1)))} className={`${input} mt-1 w-24`} />
+            <CountInput value={count} onChange={setCount} className={`${input} mt-1 w-24`} />
           </label>
         </div>
         {config.rsvp.note && <p className="text-[11px] text-slate-500 leading-relaxed">{config.rsvp.note}</p>}
-        {error && <p className="text-xs font-bold text-rose-600">{error}</p>}
+        {error && (
+          <p role="alert" className="text-xs font-bold text-rose-600">
+            {error}
+          </p>
+        )}
         <button disabled={busy} className="w-full rounded-2xl py-3 font-black text-white animate-gradient-btn disabled:opacity-60">
           {T.submit}
         </button>
@@ -1054,6 +1060,7 @@ function RsvpForm({
 /** Ticket shown right after RSVP: QR of the ticket page + the readable code. */
 function TicketModal({ T, code, url, embedded, guestName, onClose }: { T: ReturnType<typeof strings>; code: string; url: string; embedded: boolean; guestName: string; onClose: () => void }) {
   const [qr, setQr] = useState('');
+  const dialog = useDialog<HTMLDivElement>(onClose);
   useEffect(() => {
     import('qrcode')
       .then(QR => QR.toDataURL(url || code, { width: 480, margin: 1, errorCorrectionLevel: 'M' }))
@@ -1062,7 +1069,7 @@ function TicketModal({ T, code, url, embedded, guestName, onClose }: { T: Return
   }, [url, code]);
   return (
     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className={`${embedded ? 'absolute' : 'fixed'} inset-0 z-[155] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4`} onClick={onClose}>
-      <motion.div initial={{ scale: 0.9 }} animate={{ scale: 1 }} onClick={e => e.stopPropagation()} className="w-full max-w-xs bg-white rounded-3xl shadow-2xl p-5 text-center text-slate-800 space-y-3">
+      <motion.div {...dialog} aria-label={T.ticketTitle} initial={{ scale: 0.9 }} animate={{ scale: 1 }} onClick={e => e.stopPropagation()} className="outline-none w-full max-w-xs bg-white rounded-3xl shadow-2xl p-5 text-center text-slate-800 space-y-3">
         <p className="font-black text-lg text-(--c-primary-ink)">{T.ticketTitle}</p>
         <p className="text-sm font-bold text-emerald-700">{T.thanks}</p>
         {guestName && <p className="text-sm font-bold">{guestName}</p>}
