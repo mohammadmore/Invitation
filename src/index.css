@@ -1,12 +1,8 @@
 @import "tailwindcss";
+@import "./theme-invert.css";
 
 @theme {
   --font-sans: "Vazirmatn", ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
-}
-
-@keyframes splashZoom {
-  from { transform: scale(1); }
-  to { transform: scale(1.25); }
 }
 
 html, body {
@@ -19,21 +15,9 @@ body {
   font-family: var(--font-sans);
   direction: rtl;
   overflow-x: hidden;
-  background-color: #f8fafc;
+  background-color: #0f172a;
   color: #323E5E;
 }
-
-
-@keyframes float-gradient {
-  0% { transform: translate(0, 0) rotate(0deg) scale(1); filter: hue-rotate(0deg); }
-  50% { transform: translate(0, -4px) rotate(1deg) scale(1.03); filter: hue-rotate(10deg); }
-  100% { transform: translate(0, 0) rotate(0deg) scale(1); filter: hue-rotate(0deg); }
-}
-.animate-float-gradient {
-  animation: float-gradient 4s ease-in-out infinite;
-  background-size: 200% 200%;
-}
-
 
 @keyframes fluid-ink {
   0% { background-position: 0% 0%, 100% 100%, 50% 50%, 0% 100%; }
@@ -43,12 +27,180 @@ body {
 }
 
 .animate-gradient-btn {
-  background-color: #0033A0;
-  background-image: 
-    radial-gradient(circle at 0% 0%, #00B4F1 0%, transparent 60%),
-    radial-gradient(circle at 100% 100%, #0033A0 0%, transparent 60%),
-    radial-gradient(circle at 50% 50%, #00B4F1 0%, transparent 60%),
-    radial-gradient(circle at 100% 0%, #0033A0 0%, transparent 60%);
+  background-color: var(--c-btn-primary, #0033A0);
+  background-image:
+    radial-gradient(circle at 0% 0%, var(--c-btn-accent, #00B4F1) 0%, transparent 60%),
+    radial-gradient(circle at 100% 100%, var(--c-btn-primary, #0033A0) 0%, transparent 60%),
+    radial-gradient(circle at 50% 50%, var(--c-btn-accent, #00B4F1) 0%, transparent 60%),
+    radial-gradient(circle at 100% 0%, var(--c-btn-primary, #0033A0) 0%, transparent 60%);
   background-size: 250% 250%, 200% 200%, 300% 300%, 250% 250%;
   animation: fluid-ink 10s ease-in-out infinite;
+}
+
+@keyframes liquid-a {
+  0% { transform: translate(0, 0) rotate(0deg) scale(1); }
+  35% { transform: translate(3.5%, -2.5%) rotate(7deg) scale(1.07); }
+  70% { transform: translate(-1.5%, 3%) rotate(-4deg) scale(1.02); }
+  100% { transform: translate(-3.5%, 1%) rotate(-8deg) scale(1.09); }
+}
+@keyframes liquid-b {
+  0% { transform: translate(0, 0) rotate(0deg) scale(1.06); }
+  40% { transform: translate(-4%, 2.5%) rotate(-9deg) scale(1); }
+  75% { transform: translate(2%, -3%) rotate(5deg) scale(1.1); }
+  100% { transform: translate(4%, 1.5%) rotate(10deg) scale(1.03); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-gradient-btn,
+  .admin-bg::before,
+  .admin-bg::after { animation: none; }
+}
+
+/* Soft light/dark switch (see fade() in src/lib/adminTheme.tsx) */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 0.45s;
+  animation-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+}
+.mode-fade,
+.mode-fade *,
+.mode-fade *::before,
+.mode-fade *::after {
+  transition: background-color 0.45s ease, color 0.45s ease, border-color 0.45s ease, fill 0.45s ease, stroke 0.45s ease, box-shadow 0.45s ease !important;
+}
+
+/* ---------------------------------------------------------------- Admin: glassmorphism
+   Colours come from adminPalette() (src/shared/color.ts): the studio's violet/blue/pink,
+   or an invitation's own palette on its builder, dashboard and report pages. */
+/* Studio defaults (light); dark pages and per-invitation pages override these inline. */
+:root {
+  --ad-1: #7c3aed;
+  --ad-2: #2563eb;
+  --ad-3: #db2777;
+  --ad-base: #f6f1fe;
+  --ad-ink: #7c3aed;
+  --ad-btn-1: #7c3aed;
+  --ad-btn-2: #2563eb;
+  --ad-btn-3: #db2777;
+}
+
+@layer components {
+  /* Page background: base colour + two blob layers that drift slowly and independently,
+     so the colours flow into each other like liquid. Only transform is animated
+     (GPU-composited, no repaint per frame). */
+  .admin-bg {
+    --blob-1: 42%;
+    --blob-2: 32%;
+    --blob-3: 34%;
+    background-color: var(--ad-base, #f5f3ff);
+    isolation: isolate;
+  }
+  .ui-dark .admin-bg,
+  .ui-dark.admin-bg {
+    --blob-1: 45%;
+    --blob-2: 35%;
+    --blob-3: 38%;
+  }
+  .admin-bg::before,
+  .admin-bg::after {
+    content: '';
+    position: fixed;
+    inset: -25%;
+    z-index: -1;
+    pointer-events: none;
+    will-change: transform;
+  }
+  .admin-bg::before {
+    background-image:
+      radial-gradient(42rem 32rem at 83% 13%, color-mix(in srgb, var(--ad-1) var(--blob-1), transparent), transparent 70%),
+      radial-gradient(40rem 34rem at 63% 90%, color-mix(in srgb, var(--ad-3) var(--blob-3), transparent), transparent 70%);
+    animation: liquid-a 41s ease-in-out infinite alternate;
+  }
+  .admin-bg::after {
+    background-image:
+      radial-gradient(36rem 30rem at 10% 40%, color-mix(in srgb, var(--ad-2) var(--blob-2), transparent), transparent 70%),
+      radial-gradient(26rem 22rem at 45% 55%, color-mix(in srgb, var(--ad-1) 14%, transparent), transparent 70%);
+    animation: liquid-b 57s ease-in-out infinite alternate;
+  }
+  /* For pages that run for hours on a phone (booth check-in): same look, no motion */
+  .admin-bg-still::before,
+  .admin-bg-still::after {
+    animation: none;
+  }
+  .glass {
+    background-color: var(--glass-bg);
+    -webkit-backdrop-filter: blur(18px) saturate(170%);
+    backdrop-filter: blur(18px) saturate(170%);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-shadow);
+  }
+  /* Dark buttons that flip to light ones in dark mode */
+  .btn-ink {
+    background-color: var(--ink-bg);
+    color: var(--ink-fg);
+  }
+  .btn-ad {
+    color: #fff;
+    background-color: var(--ad-btn-1, #7c3aed);
+    background-image: linear-gradient(120deg, var(--ad-btn-1, #7c3aed), var(--ad-btn-2, #2563eb), var(--ad-btn-3, #db2777));
+    background-size: 160% 100%;
+    background-position: 0% 50%;
+    transition: background-position 0.4s ease, filter 0.2s ease, opacity 0.2s ease;
+  }
+  .btn-ad:hover:not(:disabled) { background-position: 100% 50%; }
+  .text-gradient-ad {
+    background-image: linear-gradient(120deg, var(--ad-ink), var(--ad-3));
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+}
+
+/* ---------------------------------------------------------------- Light / dark mode
+   Every admin page root carries ui-light or ui-dark. A page designed light and shown dark
+   (or vice versa) also carries .invert-scales (theme-invert.css): Tailwind's colour scales
+   swap shades, so text-slate-900 becomes light text, bg-amber-50 a dark amber tint, etc.
+   .no-invert restores the real palette (the live invitation preview, phone frame). */
+.ui-light,
+.no-invert {
+  color-scheme: light;
+  --surface: #ffffff;
+  --glass-bg: rgb(255 255 255 / 0.7);
+  --glass-border: rgb(255 255 255 / 0.75);
+  --glass-shadow: 0 10px 34px -12px color-mix(in srgb, var(--ad-1, #7c3aed) 28%, transparent), inset 0 1px 0 rgb(255 255 255 / 0.6);
+  --ink-bg: #0f172a;
+  --ink-fg: #ffffff;
+}
+.ui-dark {
+  color-scheme: dark;
+  --glass-bg: rgb(255 255 255 / 0.06);
+  --glass-border: rgb(255 255 255 / 0.12);
+  --glass-shadow: 0 12px 40px -16px rgb(0 0 0 / 0.6), inset 0 1px 0 rgb(255 255 255 / 0.08);
+  --ink-bg: #e2e8f0;
+  --ink-fg: #0f172a;
+}
+.ui-dark.invert-scales {
+  /* white cards/inputs of light-designed pages become a dark surface */
+  --surface: color-mix(in srgb, var(--ad-base, #160f2f) 70%, #1e1b2e);
+  /* pale fills and hairlines become translucent light layers instead of near-black */
+  --color-slate-50: rgb(255 255 255 / 0.045);
+  --color-slate-100: rgb(255 255 255 / 0.08);
+  --color-slate-200: rgb(255 255 255 / 0.13);
+}
+.no-invert { --surface: #ffffff; }
+
+@layer utilities {
+  .bg-white { background-color: var(--surface, #fff); }
+  .bg-white\/60 { background-color: color-mix(in oklab, var(--surface, #fff) 60%, transparent); }
+  .bg-white\/80 { background-color: color-mix(in oklab, var(--surface, #fff) 80%, transparent); }
+  .bg-white\/95 { background-color: color-mix(in oklab, var(--surface, #fff) 95%, transparent); }
+  @media (hover: hover) {
+    .hover\:bg-white\/60:hover { background-color: color-mix(in oklab, var(--surface, #fff) 60%, transparent); }
+    .hover\:bg-white\/70:hover { background-color: color-mix(in oklab, var(--surface, #fff) 70%, transparent); }
+  }
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .ui-light .glass { background-color: rgb(255 255 255 / 0.94); }
+  .ui-dark .glass { background-color: rgb(30 27 60 / 0.92); }
 }
