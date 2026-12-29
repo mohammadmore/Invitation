@@ -1,6 +1,6 @@
 # راهنمای نصب روی هاست (studio.asvashop.com/in)
 
-> **راهنمای قدم‌به‌قدم بدون نیاز به دانش فنی:** فایل [`CPANEL-CHECKLIST.md`](docs/CPANEL-CHECKLIST.md). این فایل داخل بسته نصب هم هست. بعد از نصب، در «تنظیمات سامانه» بخش **وضعیت نصب** درستی همه موارد را نشان می‌دهد.
+> **راهنمای قدم‌به‌قدم بدون نیاز به دانش فنی:** فایل [`docs/install.html`](docs/install.html) را در مرورگر باز کنید (داخل بسته نصب هم هست: `install-guide.html`). بعد از نصب، «وضعیت نصب» در تنظیمات سامانه درستی همه موارد را نشان می‌دهد.
 
 ساختار آدرس‌ها پس از نصب:
 
@@ -15,33 +15,26 @@
 
 ```bash
 npm install
-BASE_PATH=/in npm run release
+npm run release
+# برای آدرس دیگر: BASE_PATH=/x PUBLIC_URL=https://example.com/x npm run release
 ```
 
-پوشه `release/` ساخته می‌شود. همه وابستگی‌ها داخل `dist-server/server.cjs` قرار دارند و روی هاست به `npm install` نیازی نیست. فقط **Node.js نسخه ۱۸ یا بالاتر** لازم است.
+فایل `release/expo-invite-app.zip` و پوشه `release/expo-invite-app` ساخته می‌شود. همه وابستگی‌ها داخل `dist-server/server.cjs` قرار دارند و روی هاست به `npm install` نیازی نیست. فقط **Node.js نسخه ۱۸ یا بالاتر** لازم است.
 
 ## ۲-الف. هاست cPanel (Setup Node.js App)
 
-1. محتوای پوشه `release/` را در پوشه‌ای مثل `~/expo-invite-app` آپلود کنید.
-2. در cPanel بخش **Setup Node.js App** را باز کنید و **Create Application** را بزنید:
-   - Node.js version: ۱۸ یا بالاتر
-   - Application mode: Production
-   - Application root: `expo-invite-app`
-   - Application URL: `studio.asvashop.com` / `in`
-   - Application startup file: `app.js`
-3. در بخش Environment variables این مقادیر را وارد کنید (یا فایل `.env` را از روی `.env.example` بسازید):
-   - `ADMIN_PASSWORD` = یک رمز قوی
-   - `BASE_PATH` = `/in`
-   - `PUBLIC_URL` = `https://studio.asvashop.com/in`
-   - `DATA_DIR` = `/home/<نام‌کاربری>/expo-invite-data` (**بیرون از پوشه برنامه**)
-4. **Restart** را بزنید و آدرس `https://studio.asvashop.com/in/` را باز کنید.
+1. `expo-invite-app.zip` را در پوشه خانه (کنار `public_html`) آپلود و Extract کنید.
+2. در **Setup Node.js App** برنامه بسازید: نسخه 22 یا 20، Production، root: `expo-invite-app`، URL: `studio.asvashop.com` / `in`، startup file: `app.js`.
+3. آدرس `https://studio.asvashop.com/in/` را باز کنید. هیچ متغیری لازم نیست: داده در `~/expo-invite-data` ساخته می‌شود و رمز مدیر در `~/expo-invite-data/admin-password.txt` است.
+
+متغیرهای محیطی یا `.env` (نمونه: `.env.example`) همیشه بر این پیش‌فرض‌ها مقدم‌اند؛ نصب‌های قبلی بدون تغییر کار می‌کنند.
 
 > سرور هم درخواست‌هایی را که پیشوند `/in` دارند می‌پذیرد و هم درخواست‌هایی را که Passenger پیشوندشان را حذف کرده است. پس در هر دو حالت درست کار می‌کند.
 
 ## ۲-ب. سرور مجازی (VPS) با nginx
 
 ```bash
-# روی سرور، داخل پوشه release
+# روی سرور، داخل پوشه expo-invite-app
 cp .env.example .env   # و مقادیر را تنظیم کنید
 NODE_ENV=production node app.js     # یا با pm2: pm2 start app.js --name expo-invite
 ```
@@ -86,11 +79,11 @@ location = /in { return 301 /in/; }
 
 ## ۵. به‌روزرسانی برنامه
 
-بسته `release/` جدید را بسازید و محتوای آن را روی پوشه برنامه کپی کنید (فایل `.env` و پوشه داده دست نمی‌خورند). بعد Restart کنید.
+بسته جدید را بسازید و محتوای `release/expo-invite-app` را روی پوشه برنامه کپی کنید (فایل `.env` و پوشه داده دست نمی‌خورند). بعد Restart کنید.
 
 ## ۶. پس از اولین اجرا
 
-- مدیر با رمز `ADMIN_PASSWORD` از صفحه اصلی وارد می‌شود. مدیر همه دعوتنامه‌ها را می‌بیند و می‌تواند برای مشتری‌ای که لینک ویرایشش را گم کرده لینک جدید صادر کند.
+- مدیر با رمز داخل `admin-password.txt` (یا متغیر `ADMIN_PASSWORD`، اگر تنظیم شده باشد) از صفحه اصلی وارد می‌شود. مدیر همه دعوتنامه‌ها را می‌بیند و می‌تواند برای مشتری‌ای که لینک ویرایشش را گم کرده لینک جدید صادر کند.
 - فقط مدیر می‌تواند امضای پایین دعوتنامه («Powered by Asva Studio») را تغییر دهد.
 
 ## ۷. پنل پیامک

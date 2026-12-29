@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>چک‌لیست نصب دعوتنامه‌ساز</title>
+<meta name="claude:search" content="Persian step-by-step checklist for installing the invitation builder on cPanel hosting without coding. The reader ticks off steps, copies form values and ready-made support messages, and finds fixes for common errors. Cobalt header with a progress bar and a drawing of the cPanel form. Also: installation guide, setup manual, deployment checklist.">
+<meta name="viewport" content="width=device-width">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;600;800&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0a0d18);--ink:light-dark(#10131c,#e9edfb);--soft:light-dark(#eef2ff,#151b30);--line:light-dark(#c9d4fb,#2c3760);--blue:light-dark(#1240e0,#8ea8ff);--mute:light-dark(#4a5270,#a9b3d6);--warn:light-dark(#fff1d6,#33270c)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:90px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.9 Vazirmatn,Tahoma,sans-serif;overflow-x:clip}
+header,.bar,main{padding-inline:max(16px,calc((100vw - 1040px)/2))}
+header{background:#1240e0;color:#fff;padding-block:36px 28px}
+h1{font-size:clamp(30px,6vw,46px);line-height:1.3;margin:0 0 8px;font-weight:800}
+header p{margin:0;max-width:62ch}
+.bar{position:sticky;top:0;z-index:2;background:#0d2fa8;color:#fff;padding-block:10px;display:flex;gap:14px;align-items:center;font-weight:600}
+.bar i{flex:1;height:10px;border-radius:9px;background:#ffffff38;overflow:hidden}.bar b{display:block;height:100%;width:0;background:#fff}
+.bar button{background:none;border:0;color:#fff;font:inherit;font-weight:400;text-decoration:underline;min-height:44px;cursor:pointer}
+main{padding-block:12px 70px}
+h2{font-size:25px;line-height:1.5;margin:44px 0 6px;font-weight:800;color:var(--blue)}
+h3{font-size:18px;margin:26px 0 4px}
+section>p{margin:0 0 10px;max-width:70ch;color:var(--mute)}
+label{display:flex;gap:14px;padding:12px 0;border-bottom:1px solid var(--line);cursor:pointer}
+label input{flex:none;width:26px;height:26px;margin:3px 0 0;accent-color:#1240e0}
+label:has(:checked)>span{opacity:.5}
+label small,.note{display:block;font-size:14.5px;color:var(--mute)}
+.note{background:var(--warn);color:var(--ink);padding:12px 16px;border-radius:8px;margin:14px 0}
+code{direction:ltr;unicode-bidi:isolate;font:600 .93em/1.6 ui-monospace,Consolas,monospace;background:var(--soft);padding:1px 7px;border-radius:5px;overflow-wrap:anywhere}
+.form{border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:16px 0;background:var(--soft)}
+.form h3{margin:0;padding:10px 16px;background:#1240e0;color:#fff;direction:ltr;text-align:left;font-size:16px}
+.form div{display:grid;grid-template-columns:200px minmax(0,1fr) auto;gap:6px 14px;align-items:center;padding:10px 16px;border-top:1px solid var(--line);direction:ltr}
+.form div>span{font-size:14.5px}.form output{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 12px;font:600 15px/1.6 ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.copy{font:600 14px Vazirmatn,Tahoma,sans-serif;min-height:44px;padding:0 16px;border-radius:7px;border:1px solid var(--blue);background:none;color:var(--blue);cursor:pointer}
+:focus-visible{outline:3px solid #ff8a00;outline-offset:2px}
+details{border-bottom:1px solid var(--line);padding:6px 0}
+summary{cursor:pointer;font-weight:600;padding:8px 0}
+details p{margin:0 0 10px}
+blockquote{margin:0 0 12px;background:var(--soft);padding:12px 16px;border-radius:8px}
+@media(max-width:600px){.form div{grid-template-columns:minmax(0,1fr) auto}.form div>span{grid-column:1/-1}}
+</style>
+</head>
+<body>
+<header>
+<h1>نصب دعوتنامه‌ساز روی هاست</h1>
+<p>به کدنویسی نیاز نیست؛ همه کارها با کلیک در cPanel انجام می‌شود. مرحله‌ها را به ترتیب بروید و هر کار را که انجام دادید تیک بزنید. تیک‌ها روی همین مرورگر می‌مانند.</p>
+</header>
+<div class="bar"><span id="count" role="status">۰ از ۰</span><i><b id="fill"></b></i><button id="reset" type="button">شروع از اول</button></div>
+<main>
+<section>
+<h2>مرحله ۱: آماده‌سازی</h2>
+<label><input type="checkbox" id="a1"><span>فایل <code>expo-invite-app.zip</code> روی کامپیوترتان است.<small>آن را باز (Extract) نکنید؛ همان‌طور zip بماند.</small></span></label>
+<label><input type="checkbox" id="a2"><span>وارد cPanel هاست خود شوید.<small>آدرس، نام کاربری و رمز cPanel در ایمیلی است که شرکت هاستینگ موقع خرید فرستاده.</small></span></label>
+<label><input type="checkbox" id="a3"><span>در کادر جست‌وجوی بالای cPanel بنویسید <code>Node</code> و ببینید <b>Setup Node.js App</b> پیدا می‌شود.<small>اگر پیدا نشد، ادامه ندهید و «پیام ۱» پایین همین صفحه را برای پشتیبانی هاست بفرستید.</small></span></label>
+</section>
+<section>
+<h2>مرحله ۲: دامنه و قفل امن (https)</h2>
+<label><input type="checkbox" id="b1"><span>در cPanel بخش <b>Domains</b> را باز کنید و ببینید <code>studio.asvashop.com</code> در فهرست هست.<small>اگر نیست: <b>Create A New Domain</b> را بزنید، همین نام را بنویسید و <b>Submit</b> کنید.</small></span></label>
+<label><input type="checkbox" id="b2"><span>بخش <b>SSL/TLS Status</b> را باز کنید. کنار این دامنه باید قفل سبز باشد.<small>اگر سبز نیست، <b>Run AutoSSL</b> را بزنید و چند دقیقه بعد صفحه را تازه کنید. بدون آن دوربین ثبت حضور کار نمی‌کند.</small></span></label>
+<label><input type="checkbox" id="b3"><span>در <b>Domains</b> روی مسیر <b>Document Root</b> این دامنه کلیک کنید تا پوشه‌اش باز شود. اگر پوشه‌ای به نام <code>in</code> دارد، نامش را به <code>in-old</code> تغییر دهید.<small>اگر چنین پوشه‌ای نیست، کاری لازم نیست. اگر برنامه را قبلاً نصب کرده‌اید، به آن دست نزنید و به بخش «نصب نسخه جدید» بروید.</small></span></label>
+</section>
+<section>
+<h2>مرحله ۳: آپلود برنامه</h2>
+<label><input type="checkbox" id="c1"><span><b>File Manager</b> را باز کنید و در ستون کناری روی بالاترین پوشه (نماد خانه) کلیک کنید.<small>باید پوشه <code>public_html</code> را در فهرست ببینید. واردش <b>نشوید</b>.</small></span></label>
+<label><input type="checkbox" id="c2"><span>دکمه <b>Upload</b> را بزنید، فایل <code>expo-invite-app.zip</code> را انتخاب کنید و صبر کنید تا نوار به ۱۰۰٪ برسد و سبز شود.</span></label>
+<label><input type="checkbox" id="c3"><span>به File Manager برگردید، روی فایل zip راست‌کلیک کنید، <b>Extract</b> و بعد <b>Extract Files</b> را بزنید.<small>مسیر پیشنهادی را تغییر ندهید. اگر چیزی ندیدید، <b>Reload</b> را بزنید.</small></span></label>
+<label><input type="checkbox" id="c4"><span>پوشه تازه‌ای به نام <code>expo-invite-app</code> کنار <code>public_html</code> آمده و داخلش فایل <code>app.js</code> هست.</span></label>
+<label><input type="checkbox" id="c5"><span>فایل zip را از روی هاست پاک کنید (راست‌کلیک، <b>Delete</b>).</span></label>
+</section>
+<section>
+<h2>مرحله ۴: روشن کردن برنامه</h2>
+<label><input type="checkbox" id="d1"><span><b>Setup Node.js App</b> را باز کنید و <b>Create Application</b> را بزنید.</span></label>
+<label><input type="checkbox" id="d2"><span>فرم را دقیقاً مثل تصویر زیر پر کنید.</span></label>
+<div class="form"><h3>Create Application</h3>
+<div><span>Node.js version</span><output>22</output><span dir="rtl">یا 20</span></div>
+<div><span>Application mode</span><output>Production</output><span></span></div>
+<div><span>Application root</span><output>expo-invite-app</output><button class="copy" type="button">کپی</button></div>
+<div><span>Application URL (فهرست)</span><output>studio.asvashop.com</output><span></span></div>
+<div><span>Application URL (کادر کناری)</span><output>in</output><button class="copy" type="button">کپی</button></div>
+<div><span>Application startup file</span><output>app.js</output><button class="copy" type="button">کپی</button></div>
+</div>
+<label><input type="checkbox" id="d3"><span>دکمه <b>Create</b> را بزنید.<small>بخش Environment variables را خالی بگذارید و دکمه Run NPM Install را نزنید؛ هیچ‌کدام لازم نیست.</small></span></label>
+<label><input type="checkbox" id="d4"><span>در مرورگر آدرس <code>https://studio.asvashop.com/in/</code> را باز کنید. باید صفحه «سازنده دعوتنامه دیجیتال نمایشگاه» بیاید.<small>بار اول ممکن است چند ثانیه طول بکشد. اگر خطا دیدید، بخش «اگر مشکلی پیش آمد» را ببینید.</small></span></label>
+</section>
+<section>
+<h2>مرحله ۵: ورود مدیر</h2>
+<p>برنامه در اولین اجرا خودش پوشه اطلاعات و یک رمز قوی ساخته است.</p>
+<label><input type="checkbox" id="e1"><span>در <b>File Manager</b>، بالاترین پوشه را باز و <b>Reload</b> کنید. وارد پوشه <code>expo-invite-data</code> شوید.</span></label>
+<label><input type="checkbox" id="e2"><span>روی فایل <code>admin-password.txt</code> راست‌کلیک کنید و <b>View</b> را بزنید. رمز مدیر همان یک خط است؛ آن را در جای امنی یادداشت کنید.<small>رمز دلخواه می‌خواهید؟ به‌جای View گزینه <b>Edit</b> را بزنید، متن را با رمز خودتان (دست‌کم ۱۰ حرف) عوض و ذخیره کنید، بعد در Setup Node.js App دکمه <b>Restart</b> را بزنید.</small></span></label>
+<label><input type="checkbox" id="e3"><span>به صفحه برنامه برگردید و پایین صفحه با این رمز وارد شوید.</span></label>
+<label><input type="checkbox" id="e4"><span>روی <b>تنظیمات سامانه</b> کلیک کنید. در «وضعیت نصب» موارد ضروری باید سبز باشند.<small>اگر موردی زرد بود، راه‌حل زیر همان مورد نوشته شده است. اگر «تشخیص IP بازدیدکننده» زرد ماند، «پیام ۲» را برای پشتیبانی هاست بفرستید. موارد «اختیاری» می‌توانند خاکستری بمانند.</small></span></label>
+</section>
+<section>
+<h2>مرحله ۶: امتحان نهایی</h2>
+<label><input type="checkbox" id="f1"><span>یک دعوتنامه آزمایشی با آدرس <code>test-install</code> بسازید و یک لوگو و یک ویدئوی کوتاه MP4 در آن بگذارید.</span></label>
+<label><input type="checkbox" id="f2"><span>مواردی را که ندارید «نمایش داده نشود» کنید و در مرحله آخر <b>انتشار نهایی</b> را بزنید.</span></label>
+<label><input type="checkbox" id="f3"><span>لینک دعوتنامه را روی گوشی باز کنید. اگر «اعلام حضور» را فعال کرده‌اید، یک حضور ثبت کنید و ببینید در برنامه دیده می‌شود.</span></label>
+<label><input type="checkbox" id="f4"><span>اگر از ثبت حضور در غرفه استفاده می‌کنید: لینک متصدی را روی گوشی باز کنید، دوربین را روشن و بلیت آزمایشی را اسکن کنید.</span></label>
+<label><input type="checkbox" id="f5"><span>اگر پنل پیامک دارید: در <b>تنظیمات سامانه</b> اطلاعاتش را وارد کنید و یک <b>ارسال آزمایشی</b> به شماره خودتان بفرستید.<small>اگر خطای اتصال گرفتید، «پیام ۳» را برای پشتیبانی هاست بفرستید.</small></span></label>
+<label><input type="checkbox" id="f6"><span>دعوتنامه آزمایشی را حذف کنید. نصب کامل شد.</span></label>
+</section>
+<section>
+<h2>پشتیبان‌گیری هفتگی</h2>
+<p>همه اطلاعات شما در یک پوشه است: <code>expo-invite-data</code></p>
+<ol>
+<li>در File Manager روی این پوشه راست‌کلیک کنید و <b>Compress</b> و بعد <b>Zip Archive</b> را بزنید.</li>
+<li>فایل zip ساخته‌شده را <b>Download</b> کنید و بعد از روی هاست پاک کنید.</li>
+</ol>
+<div class="note">این فایل رمز مدیر، کلید پیامک و اطلاعات مهمان‌ها را دارد. آن را برای کسی نفرستید.</div>
+</section>
+<section>
+<h2>نصب نسخه جدید</h2>
+<p>اگر برنامه از قبل روی هاست نصب است، به‌جای مرحله‌های بالا این کارها را انجام دهید.</p>
+<ol>
+<li>از <code>expo-invite-data</code> پشتیبان بگیرید. اگر در Setup Node.js App برای <code>DATA_DIR</code> مسیر دیگری نوشته‌اید، از همان پوشه؛ و اگر پوشه‌ای به نام <code>data</code> داخل پوشه برنامه هست، از آن.</li>
+<li>در Setup Node.js App ببینید Application root چیست. اگر <code>expo-invite-app</code> است، zip جدید را مثل مرحله ۳ کنار <code>public_html</code> آپلود و Extract کنید تا فایل‌های جدید جای قبلی‌ها بنشینند.</li>
+<li>اگر نام دیگری است، بعد از Extract محتوای پوشه <code>expo-invite-app</code> را به همان پوشه منتقل و جایگزین کنید.</li>
+<li>به متغیرهای قبلی دست نزنید؛ مثل قبل کار می‌کنند و رمز مدیر هم همان می‌ماند.</li>
+<li>در Setup Node.js App دکمه <b>Restart</b> را بزنید و در «وضعیت نصب» تاریخ نسخه را ببینید.</li>
+<li>روی گوشی متصدی‌های غرفه، صفحه ثبت حضور را یک بار با اینترنت باز کنید.</li>
+</ol>
+</section>
+<section>
+<h2>اگر مشکلی پیش آمد</h2>
+<details><summary>صفحه «برنامه هنوز اجرا نشده است» آمد</summary><p>علت و راه‌حل در همان صفحه نوشته شده. بعد از اصلاح، Restart را بزنید.</p></details>
+<details><summary>خطای 503 یا «We're sorry, but something went wrong»</summary><p>در Setup Node.js App بررسی کنید startup file دقیقاً <code>app.js</code> و Application root دقیقاً <code>expo-invite-app</code> باشد، بعد Restart کنید. اگر درست نشد، فایل <code>stderr.log</code> داخل پوشه برنامه را با View باز کنید و چند خط آخرش را برای پشتیبانی بفرستید.</p></details>
+<details><summary>خطای 404 در آدرس ‎/in/</summary><p>در Application URL باید دامنه <code>studio.asvashop.com</code> و کادر کناری <code>in</code> باشد و برنامه روشن (Started) باشد.</p></details>
+<details><summary>صفحه سفید یا به‌هم‌ریخته است</summary><p>این بسته فقط برای آدرس <code>studio.asvashop.com/in</code> ساخته شده است. اگر آدرس دیگری می‌خواهید، بسته باید برای آن دوباره ساخته شود.</p></details>
+<details><summary>فایل admin-password.txt نیست</summary><p>اول یک بار صفحه برنامه را در مرورگر باز کنید و بعد در File Manager دکمه Reload را بزنید. اگر قبلاً متغیر <code>ADMIN_PASSWORD</code> را در Setup Node.js App نوشته‌اید، رمز همان است و این فایل ساخته نمی‌شود.</p></details>
+<details><summary>رمز مدیر را فراموش کرده‌ام</summary><p>فایل <code>admin-password.txt</code> را دوباره ببینید (مرحله ۵).</p></details>
+<details><summary>پیام «تلاش‌های ناموفق زیاد بود» یا «تعداد درخواست‌ها زیاد است»</summary><p>۱۵ دقیقه صبر کنید یا Restart بزنید. اگر برای همه تکرار شد، «پیام ۲» را بفرستید.</p></details>
+<details><summary>آپلود ویدئو قطع می‌شود یا خطای 413 می‌دهد</summary><p>ویدئو را زیر ۲۰ مگابایت بگیرید یا «پیام ۴» را بفرستید. اگر ویدئوی MOV آیفون پذیرفته نمی‌شود، آن را به MP4 تبدیل کنید.</p></details>
+<details><summary>دوربین ثبت حضور باز نمی‌شود</summary><p>آدرس باید با <code>https://</code> شروع شود (مرحله ۲) و در مرورگر گوشی اجازه دوربین داده شده باشد.</p></details>
+<details><summary>«سلامت فایل‌های اطلاعات» فایل آسیب‌دیده نشان می‌دهد</summary><p>همان فایل را از آخرین پشتیبان در جای خودش برگردانید. برنامه فایل آسیب‌دیده را پاک نمی‌کند.</p></details>
+</section>
+<section>
+<h2>پیام‌های آماده برای پشتیبانی هاست</h2>
+<h3>پیام ۱: ابزار Node.js نیست</h3>
+<blockquote>سلام. برای اجرای یک برنامه Node.js به ابزار «Setup Node.js App» در cPanel با نسخه 20 یا 22 نیاز دارم. لطفاً آن را برای حساب من فعال کنید یا بگویید روی کدام سرویس شما در دسترس است.</blockquote><button class="copy" type="button">کپی پیام ۱</button>
+<h3>پیام ۲: تشخیص IP بازدیدکننده</h3>
+<blockquote>سلام. یک برنامه Node.js با Setup Node.js App روی studio.asvashop.com/in اجرا کرده‌ام. برنامه IP واقعی بازدیدکننده را دریافت نمی‌کند. لطفاً تنظیم کنید که هدر X-Forwarded-For با IP واقعی کاربر به برنامه ارسال شود.</blockquote><button class="copy" type="button">کپی پیام ۲</button>
+<h3>پیام ۳: اتصال به پنل پیامک</h3>
+<blockquote>سلام. برنامه Node.js من روی studio.asvashop.com باید با https به وب‌سرویس پنل پیامک (مثلاً api.kavenegar.com یا api.sms.ir) وصل شود، اما اتصال برقرار نمی‌شود. لطفاً اتصال خروجی به این دامنه روی پورت 443 را باز کنید.</blockquote><button class="copy" type="button">کپی پیام ۳</button>
+<h3>پیام ۴: حجم آپلود</h3>
+<blockquote>سلام. در برنامه Node.js روی studio.asvashop.com/in آپلود فایل‌های بزرگ خطای 413 می‌دهد. لطفاً حداکثر حجم درخواست (Request Body) این مسیر را به 50 مگابایت افزایش دهید.</blockquote><button class="copy" type="button">کپی پیام ۴</button>
+</section>
+</main>
+<script>
+{
+  const key = 'expo-install-steps', boxes = [...document.querySelectorAll('label input')], fa = n => n.toLocaleString('fa-IR');
+  let done = [];
+  try { done = JSON.parse(localStorage.getItem(key)) || []; } catch {}
+  const show = () => {
+    const n = boxes.filter(b => b.checked).length;
+    document.getElementById('count').textContent = n === boxes.length ? 'همه کارها انجام شد' : `${fa(n)} از ${fa(boxes.length)} کار`;
+    document.getElementById('fill').style.width = `${n / boxes.length * 100}%`;
+  };
+  const save = () => {
+    try { localStorage.setItem(key, JSON.stringify(boxes.filter(b => b.checked).map(b => b.id))); } catch {}
+    show();
+  };
+  boxes.forEach(b => { b.checked = done.includes(b.id); b.addEventListener('change', save); });
+  document.getElementById('reset').addEventListener('click', () => { boxes.forEach(b => (b.checked = false)); save(); });
+  document.querySelectorAll('.copy').forEach(b => {
+    const label = b.textContent, from = b.previousElementSibling;
+    b.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(from.textContent); b.textContent = 'کپی شد'; }
+      catch { getSelection().selectAllChildren(from); b.textContent = 'انتخاب شد؛ Ctrl+C'; }
+      setTimeout(() => (b.textContent = label), 1800);
+    });
+  });
+  show();
+}
+</script>
+</body>
+</html>
