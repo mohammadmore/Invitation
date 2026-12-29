@@ -36,6 +36,7 @@ import {
   type NotifySettings,
   type SmsSettings,
 } from '../src/shared/notify';
+import { chooseDataDir, passwordFromFile } from './setup';
 import { createSmsQueue } from './smsQueue';
 import { createStats, statTotals, type DayStats } from './stats';
 import { cleanTmp, createLocks, DamagedFileError, damagedFiles, mapLimit, readJson, writeJson } from './store';
@@ -53,11 +54,11 @@ const PORT = process.env.PORT || 3000;
 /** URL prefix the app is served under, e.g. "/in" for https://studio.asvashop.com/in/ */
 const BASE_PATH = ('/' + (process.env.BASE_PATH ?? '/in').replace(/^\/+|\/+$/g, '')).replace(/^\/$/, '');
 /** Optional canonical public URL (e.g. https://studio.asvashop.com/in) used in link previews. */
-const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
+const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.DEFAULT_PUBLIC_URL || '').replace(/\/+$/, '');
 const APP_ROOT = path.resolve(
   process.env.APP_ROOT || (typeof __dirname !== 'undefined' && path.basename(__dirname) === 'dist-server' ? path.join(__dirname, '..') : process.cwd()),
 );
-const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(APP_ROOT, 'data'));
+const DATA_DIR = chooseDataDir(APP_ROOT);
 const INVITES_DIR = path.join(DATA_DIR, 'invitations');
 const RSVP_DIR = path.join(DATA_DIR, 'rsvp');
 const STATS_DIR = path.join(DATA_DIR, 'stats');
@@ -67,8 +68,8 @@ const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const OPS_DIR = path.join(DATA_DIR, 'checkin-ops');
 const TRASH_DIR = path.join(DATA_DIR, 'trash');
 const LOCKS_DIR = path.join(DATA_DIR, 'locks');
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const ALLOW_OPEN_ACCESS = process.env.ALLOW_OPEN_ACCESS === 'true';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || (isProd && !ALLOW_OPEN_ACCESS ? passwordFromFile(DATA_DIR) : '');
 const UPLOAD_QUOTA_MB = Number(process.env.UPLOAD_QUOTA_MB) || 3000;
 const UPLOAD_GRACE_DAYS = Number(process.env.UPLOAD_GRACE_DAYS) || 7;
 /** Deleted invitations can be restored by the admin for this many days. */
@@ -76,10 +77,7 @@ const TRASH_DAYS = Number(process.env.TRASH_DAYS) || 30;
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
 const TRUST_PROXY = process.env.TRUST_PROXY ?? 'loopback';
 
-if (isProd && !ADMIN_PASSWORD && !ALLOW_OPEN_ACCESS) {
-  console.error('[fatal] ADMIN_PASSWORD is not set. Set it in .env (or ALLOW_OPEN_ACCESS=true to let anyone create invitations).');
-  process.exit(1);
-}
+if (isProd && !ADMIN_PASSWORD && !ALLOW_OPEN_ACCESS) throw new Error('no admin password'); // (can't happen: one was just created)
 
 for (const dir of [INVITES_DIR, RSVP_DIR, STATS_DIR, NOTIFY_DIR, UPLOADS_DIR, OPS_DIR, TRASH_DIR, LOCKS_DIR]) mkdirSync(dir, { recursive: true });
 
@@ -1244,6 +1242,7 @@ api.get('/health', async (req, res) => {
     ipOk: !!ip && ip !== 'unknown' && !LOOPBACK.has(ip),
     node: process.versions.node,
     nodeOk: Number(process.versions.node.split('.')[0]) >= 20,
+    version: process.env.APP_VERSION || '',
     dataDir: DATA_DIR,
     dataWritable,
     dataOutsideApp: !inside(DATA_DIR, APP_ROOT),
@@ -2004,6 +2003,9 @@ async function start() {
 process.on('unhandledRejection', err => console.error('[unhandled]', err));
 
 start().catch(err => {
+  // Set by the release's app.js: shows the reason on the page.
+  const report = (globalThis as any).startupFailed;
+  if (report) return report(err);
   console.error(err);
   process.exit(1);
 });

@@ -191,6 +191,8 @@ export interface Health {
   nodeOk: boolean;
   dataDir: string;
   dataWritable: boolean;
+  /** Build date and commit of the installed release */
+  version: string;
   dataOutsideApp: boolean;
   dataNotPublic: boolean;
   publicUrl: string;

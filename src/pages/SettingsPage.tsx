@@ -340,6 +340,11 @@ function InstallHealth() {
           </li>
         ))}
       </ul>
+      {h.version && (
+        <p className="text-xs text-slate-500">
+          نسخه نصب‌شده: <span dir="ltr">{h.version}</span>
+        </p>
+      )}
     </Section>
   );
 }
