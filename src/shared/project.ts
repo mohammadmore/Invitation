@@ -27,12 +27,12 @@ export const PASSWORD_MIN = 8;
 // ---------- progress
 
 export const STAGES = [
-  { id: 'brief', label: 'منتظر اطلاعات', cls: 'bg-slate-500/20 text-slate-500' },
-  { id: 'design', label: 'در حال طراحی', cls: 'bg-sky-500/20 text-sky-600' },
-  { id: 'client', label: 'منتظر نظر کارفرما', cls: 'bg-violet-500/20 text-violet-600' },
-  { id: 'changes', label: 'اصلاحات کارفرما', cls: 'bg-amber-500/20 text-amber-600' },
-  { id: 'approved', label: 'تأییدشده', cls: 'bg-emerald-500/20 text-emerald-600' },
-  { id: 'done', label: 'تحویل‌شده', cls: 'bg-slate-500/20 text-slate-500' },
+  { id: 'brief', label: 'منتظر اطلاعات', cls: 'bg-slate-500/20 text-slate-600' },
+  { id: 'design', label: 'در حال طراحی', cls: 'bg-sky-500/20 text-sky-700' },
+  { id: 'client', label: 'منتظر نظر کارفرما', cls: 'bg-violet-500/20 text-violet-700' },
+  { id: 'changes', label: 'اصلاحات کارفرما', cls: 'bg-amber-500/20 text-amber-700' },
+  { id: 'approved', label: 'تأییدشده', cls: 'bg-emerald-500/20 text-emerald-700' },
+  { id: 'done', label: 'تحویل‌شده', cls: 'bg-slate-500/20 text-slate-600' },
 ] as const;
 export type StageId = (typeof STAGES)[number]['id'];
 export const stageOf = (id: string) => STAGES.find(s => s.id === id) ?? STAGES[1];

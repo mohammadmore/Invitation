@@ -61,6 +61,7 @@ export default function ReportPage({ id }: { id: string }) {
   );
   const byDay = Object.entries(r.rsvp.byDay).sort(([a], [b]) => (a || '9').localeCompare(b || '9'));
   const viewDays = Object.entries(r.days).filter(([, d]) => d.view).sort(([a], [b]) => a.localeCompare(b));
+  const acts = ([['دیدن زمان و مکان', n('details')], ['ثبت در تقویم', n('gcal') + n('ics')], ['مسیریابی', n('map')], ['نقشه غرفه', n('boothMap')], ['تماس با شرکت', n('contact') + n('vcard')], ['اشتراک‌گذاری', n('share')], ['دریافت کاتالوگ', n('catalog')]] as [string, number][]).filter(([, v]) => v > 0);
   return (
     <div className="min-h-[100dvh] bg-slate-200 print:bg-white text-slate-900 p-4 print:p-0" dir="rtl">
       <style>{'@page{size:A4;margin:14mm}@media print{body{background:#fff!important}}'}</style>
@@ -112,9 +113,11 @@ export default function ReportPage({ id }: { id: string }) {
             <Table head={['روز', 'نفر']} rows={byDay.map(([d, c]) => [day(d), c])} />
           </Block>
         )}
-        <Block title="کارهای بازدیدکنندگان">
-          <Table head={['کار', 'دفعات']} rows={([['دیدن زمان و مکان', n('details')], ['ثبت در تقویم', n('gcal') + n('ics')], ['مسیریابی', n('map')], ['نقشه غرفه', n('boothMap')], ['تماس با شرکت', n('contact') + n('vcard')], ['اشتراک‌گذاری', n('share')], ['دریافت کاتالوگ', n('catalog')]] as [string, number][]).filter(([, v]) => v > 0)} />
-        </Block>
+        {acts.length > 0 && (
+          <Block title="کارهای بازدیدکنندگان">
+            <Table head={['کار', 'دفعات']} rows={acts} />
+          </Block>
+        )}
         {r.checkin && r.visits.total > 0 && (
           <Block title="حضور در غرفه">
             <p className="text-sm leading-relaxed">

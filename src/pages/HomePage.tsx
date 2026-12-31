@@ -18,6 +18,7 @@ const SORTS: [Sort, string][] = [
   ['due', 'نزدیک‌ترین مهلت'],
   ['event', 'نمایشگاه'],
 ];
+const STAGE_CLS: Record<string, string> = { brief: 'bg-slate-500/30 text-slate-300', design: 'bg-sky-500/20 text-sky-300', client: 'bg-violet-500/20 text-violet-300', changes: 'bg-amber-500/20 text-amber-300', approved: 'bg-emerald-500/20 text-emerald-300', done: 'bg-slate-500/30 text-slate-300' };
 const today = () => new Date().toLocaleDateString('en-CA');
 const isLate = (i: RecordSummary) => !!i.due && i.due <= today() && i.stage !== 'done' && !i.ended;
 const passes = (i: RecordSummary, f: Filter, me: string) => {
@@ -368,7 +369,7 @@ export default function HomePage() {
                   <div className="flex-1 min-w-full sm:min-w-0">
                     <p className="font-bold truncate">{label(item.company, item.event)}</p>
                     <p className="text-xs text-slate-400 flex flex-wrap items-center gap-2 mt-0.5">
-                      <span className={`text-[10px] font-bold rounded-full px-2 py-0.5 ${stageOf(item.stage).cls}`}>{stageOf(item.stage).label}</span>
+                      <span className={`text-[10px] font-bold rounded-full px-2 py-0.5 ${STAGE_CLS[stageOf(item.stage).id]}`}>{stageOf(item.stage).label}</span>
                       <StatusBadge status={item.status} />
                       {nameOf(item.ownerId) && (
                         <span className="inline-flex items-center gap-1">

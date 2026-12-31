@@ -42,6 +42,9 @@ export default function PreviewPage({ id }: { id: string }) {
       .finally(hideSplash);
   }, [id, token]);
 
+  // Kept here: the panel closes while the client points at a part.
+  const [message, setMessage] = useState('');
+  const [files, setFiles] = useState<Attachment[]>([]);
   const missing = useMemo(() => (config ? validateForPublish(config).length : 0), [config]);
   // The client's panel follows the light/dark choice, in the invitation's own palette.
   // Only the panel: the invitation itself is always shown as designed.
@@ -93,7 +96,7 @@ export default function PreviewPage({ id }: { id: string }) {
           {[view.approved ? 'این نسخه را تأیید کرده‌اید' : published ? 'پیش‌نمایش آخرین تغییرات — دعوتنامه منتشر شده است' : 'پیش‌نمایش — هنوز منتشر نشده', missing ? `${missing.toLocaleString('fa-IR')} مورد هنوز تکمیل نشده (کادر قرمز)` : ''].filter(Boolean).join(' — ')}
         </div>
       </div>
-      {panel && <FeedbackPanel scope={scope} palette={palette} id={id} token={token} revision={revision} missing={missing} part={part} setPart={setPart} view={view} setView={setView} onPick={() => (setPanel(false), setPicking(true))} onClose={() => setPanel(false)} />}
+      {panel && <FeedbackPanel scope={scope} palette={palette} id={id} token={token} revision={revision} missing={missing} part={part} setPart={setPart} message={message} setMessage={setMessage} files={files} setFiles={setFiles} view={view} setView={setView} onPick={() => (setPanel(false), setPicking(true))} onClose={() => setPanel(false)} />}
     </>
   );
 }
@@ -107,6 +110,10 @@ function FeedbackPanel({
   missing,
   part,
   setPart,
+  message,
+  setMessage,
+  files,
+  setFiles,
   view,
   setView,
   onPick,
@@ -120,14 +127,16 @@ function FeedbackPanel({
   missing: number;
   part: string;
   setPart: (p: string) => void;
+  message: string;
+  setMessage: (m: string) => void;
+  files: Attachment[];
+  setFiles: React.Dispatch<React.SetStateAction<Attachment[]>>;
   view: { approved: boolean; feedback: Feedback[]; changes: Change[]; changesSince: string };
   setView: (v: { approved: boolean; feedback: Feedback[]; changes: Change[]; changesSince: string }) => void;
   onPick: () => void;
   onClose: () => void;
 }) {
   const [name, setName] = useState(() => local.get('feedback-name') || '');
-  const [message, setMessage] = useState('');
-  const [files, setFiles] = useState<Attachment[]>([]);
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState<'' | 'comment' | 'approved' | 'outdated'>('');
   const [error, setError] = useState('');

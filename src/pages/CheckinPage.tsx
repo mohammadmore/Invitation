@@ -335,7 +335,7 @@ export default function CheckinPage({ id }: { id: string }) {
 
   const today = useMemo(() => (info ? new Intl.DateTimeFormat('en-CA', { timeZone: info.timezone }).format(new Date()) : ''), [info]);
   const present = guests.filter(g => g.checkedInAt);
-  const expectedToday = guests.filter(g => !g.walkIn && (g.day === today || !g.day));
+  const expectedToday = guests.filter(g => !g.walkIn && !g.declined && (g.day === today || !g.day));
   const people = (list: CheckinGuest[]) => list.reduce((n, g) => n + g.count, 0);
 
   if (fatal) {
@@ -466,7 +466,7 @@ function GuestLine({ g }: { g: CheckinGuest }) {
     <div className="min-w-0">
       <p className="font-black truncate">{g.name}</p>
       <p className="text-xs text-slate-400 truncate">
-        {[g.org, `${fa(g.count)} نفر`, g.repName && `کارشناس: ${g.repName}`, g.channel && channelLabel(g.channel), g.walkIn && 'بدون اعلام قبلی'].filter(Boolean).join('، ')}
+        {[g.declined && 'اعلام کرده که نمی‌آید', g.org, `${fa(g.count)} نفر`, g.repName && `کارشناس: ${g.repName}`, g.channel && channelLabel(g.channel), g.walkIn && 'بدون اعلام قبلی'].filter(Boolean).join('، ')}
       </p>
     </div>
   );

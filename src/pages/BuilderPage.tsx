@@ -690,12 +690,12 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
             >
               <ArrowRight className="w-4 h-4" /> قبلی
             </button>
-            <button onClick={() => setShowPreview(true)} className="md:hidden inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl px-4 py-3 font-bold text-slate-700 bg-white border border-slate-300">
+            <button onClick={() => setShowPreview(true)} className="md:hidden inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-3 font-bold text-slate-700 bg-white border border-slate-300">
               <Eye className="w-4 h-4" /> پیش‌نمایش
             </button>
             <div className="flex-1" />
             {!isLast && (
-              <button onClick={() => goStep(visible[position + 1])} className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl px-6 py-3 font-black text-white btn-ad hover:brightness-110 shadow-lg shadow-(color:--ad-ink)/20">
+              <button onClick={() => goStep(visible[position + 1])} className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl px-4 sm:px-6 py-3 font-black text-white btn-ad hover:brightness-110 shadow-lg shadow-(color:--ad-ink)/20">
                 مرحله بعد <ArrowLeft className="w-4 h-4" />
               </button>
             )}

@@ -438,8 +438,8 @@ export default function InvitationView({
   } as React.CSSProperties;
 
   // Cards of some layouts are dark (or see-through): brand colours used as text must stay readable there.
-  const cardStyle = { '--c-story-ink': ensureContrast(theme.primary, theme.background, 4.5), '--c-story-accent': ensureContrast(theme.accent, theme.background, 3.2) } as React.CSSProperties;
-  if (config.layout === 'night') Object.assign(cardStyle, { '--c-primary-ink': ensureContrast(theme.primary, NIGHT_CARD, 4.5), '--c-accent-ink': ensureContrast(theme.accent, NIGHT_CARD, 4.5) });
+  const cardStyle = { '--c-story-ink': ensureContrast(theme.primary, theme.background, 8), '--c-story-accent': ensureContrast(theme.accent, theme.background, 3.2) } as React.CSSProperties;
+  if (config.layout === 'night') Object.assign(cardStyle, { '--c-primary-ink': ensureContrast(theme.primary, NIGHT_CARD, 8), '--c-accent-ink': ensureContrast(theme.accent, NIGHT_CARD, 4.5) });
 
   const letterParagraphs = fillPlaceholders(texts.letter, L, guestName, repName)
     .split(/\n\s*\n/)
@@ -1104,7 +1104,7 @@ function RsvpForm({
           </label>
         )}
         </>}
-        {attending && <div className="grid grid-cols-[1fr_auto] gap-2">
+        {attending && <div className="grid grid-cols-[minmax(0,1fr)_6rem] gap-2">
           {days.length > 1 && (
             <label className="block text-xs font-bold text-slate-600">
               {T.day}

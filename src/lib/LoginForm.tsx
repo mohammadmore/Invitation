@@ -8,7 +8,7 @@ import { api, serverMeta, setAdminPassword, setSession } from './api';
  * `adminOnly`: pages only administrators may open.
  */
 export default function LoginForm({ title, note, adminOnly, onDone }: { title: string; note?: string; adminOnly?: boolean; onDone: () => void }) {
-  const [team, setTeam] = useState(false);
+  const [team, setTeam] = useState<boolean | null>(null);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -41,6 +41,7 @@ export default function LoginForm({ title, note, adminOnly, onDone }: { title: s
     setAdminPassword('');
   }
 
+  if (team === null) return null; // the fields must not change under someone's fingers
   const input = 'w-full rounded-xl border border-slate-300 bg-white text-slate-900 px-3.5 py-2.5 outline-none focus:border-(color:--ad-ink)';
   return (
     <form onSubmit={submit} className="glass rounded-3xl p-8 w-full max-w-sm mx-auto text-center space-y-4 text-slate-900">
