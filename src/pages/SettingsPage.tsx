@@ -1,9 +1,9 @@
-import type React from 'react';
 import { useEffect, useState } from 'react';
-import { CircleCheck, Home, Loader2, Lock, MessageSquareText, Save, Send, TriangleAlert } from 'lucide-react';
-import { api, ApiError, getAdminPassword, setAdminPassword, type Health, type SettingsView } from '../lib/api';
+import { CircleCheck, Home, Loader2, MessageSquareText, Save, Send, TriangleAlert } from 'lucide-react';
+import { api, ApiError, type Health, type SettingsView, type StudioSettings } from '../lib/api';
 import { route } from '../lib/paths';
 import { hideSplash } from '../lib/splash';
+import LoginForm from '../lib/LoginForm';
 import { ColorModeToggle, useAdminTheme } from '../lib/adminTheme';
 import { SECRET_MASK, SMS_PROVIDERS, type SecretField, type SmsSettings } from '../shared/notify';
 import { LoadFailed } from '../builder/liveSettings';
@@ -56,7 +56,7 @@ export default function SettingsPage() {
       </div>
     );
   }
-  if (state === 'locked') return <Login onDone={load} />;
+  if (state === 'locked') return <div className="min-h-[100dvh] flex items-center justify-center admin-bg p-6"><LoginForm title="تنظیمات سامانه — ورود مدیر" adminOnly onDone={load} /></div>;
   if (state === 'error') {
     return (
       <div className="min-h-[100dvh] flex items-center justify-center admin-bg p-6">
@@ -132,6 +132,7 @@ export default function SettingsPage() {
       </header>
       <main className="max-w-3xl mx-auto px-4 py-6 space-y-4">
         <InstallHealth />
+        <StudioSection saved={saved} onSaved={setSaved} />
         <Section
           title="پنل پیامک"
           description="برای ارسال اعلان «اعلام حضور» به کارشناس‌ها و مدیران. اطلاعات فقط روی سرور ذخیره می‌شود و کلیدها هرگز کامل نمایش داده نمی‌شوند؛ برای تغییر، مقدار جدید را وارد کنید."
@@ -255,40 +256,9 @@ export default function SettingsPage() {
         )}
 
         <p className="text-xs text-slate-500 flex items-center gap-1.5">
-          <MessageSquareText className="w-4 h-4" /> قوانین اعلان هر دعوتنامه (به چه کسی، با چه متنی) در ویزارد، مرحله «مهمانان» تنظیم می‌شود.
+          <MessageSquareText className="w-4 h-4" /> قوانین اعلان هر دعوتنامه (به چه کسی، با چه متنی) در ویزارد، مرحله «مهمان‌ها و پیگیری» تنظیم می‌شود.
         </p>
       </main>
-    </div>
-  );
-}
-
-function Login({ onDone }: { onDone: () => void }) {
-  const [password, setPassword] = useState(getAdminPassword());
-  const [error, setError] = useState('');
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
-    setAdminPassword(password);
-    setError('');
-    try {
-      const r = await api.auth();
-      if (r.admin) return onDone();
-      setError('رمز نادرست است');
-    } catch (err) {
-      setError((err as Error).message); // no connection, too many attempts, …
-    }
-    setAdminPassword('');
-  }
-  return (
-    <div className="min-h-[100dvh] flex items-center justify-center admin-bg p-6">
-      <form onSubmit={submit} className="glass rounded-3xl p-8 w-full max-w-sm text-center space-y-4">
-        <div className="mx-auto w-12 h-12 rounded-2xl bg-(color:--ad-ink)/15 text-(color:--ad-ink) flex items-center justify-center">
-          <Lock className="w-6 h-6" />
-        </div>
-        <h1 className="font-black text-lg">تنظیمات سامانه — ورود مدیر</h1>
-        <input type="password" autoFocus value={password} onChange={e => setPassword(e.target.value)} placeholder="رمز مدیر" className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 outline-none focus:border-(color:--ad-ink)" />
-        {error && <p className="text-sm text-rose-600">{error}</p>}
-        <button className="w-full rounded-xl btn-ad hover:brightness-110 text-white font-black py-3">ورود</button>
-      </form>
     </div>
   );
 }
@@ -345,6 +315,42 @@ function InstallHealth() {
           نسخه نصب‌شده: <span dir="ltr">{h.version}</span>
         </p>
       )}
+    </Section>
+  );
+}
+
+/** How the studio hears about its clients' messages, and the default for new invitations. */
+function StudioSection({ saved, onSaved }: { saved: SettingsView; onSaved: (s: SettingsView) => void }) {
+  const [studio, setStudio] = useState<StudioSettings>(saved.studio);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const set = (patch: Partial<StudioSettings>) => (setStudio(s => ({ ...s, ...patch })), setMsg(null));
+  return (
+    <Section title="کار با کارفرما" description="وقتی کارفرما نظر می‌دهد، نسخه‌ای را تأیید می‌کند یا اطلاعات می‌فرستد، به مسئول همان دعوتنامه و شماره‌های زیر پیامک می‌رود.">
+      <a href={route('team')} className="inline-block text-sm font-bold text-(color:--ad-ink) underline underline-offset-4">مدیریت اعضا و موبایل آن‌ها</a>
+      <Toggle checked={studio.notifySms} onChange={notifySms => set({ notifySms })} label="پیامک پیام‌های کارفرما" />
+      {studio.notifySms && (
+        <>
+          {saved.sms.provider === 'none' && <p className="text-xs text-amber-700">پنل پیامک هنوز تنظیم نشده؛ تا آن زمان پیام‌ها فقط در صفحه اصلی و ویرایش دعوتنامه دیده می‌شوند.</p>}
+          <Field label="شماره‌های همیشگی استودیو (اختیاری)" hint="هر شماره در یک خط یا با ویرگول.">
+            <TextArea dir="ltr" className="text-left" rows={2} value={studio.numbers} onChange={e => set({ numbers: e.target.value })} placeholder="0912…, 0935…" />
+          </Field>
+        </>
+      )}
+      <Toggle checked={studio.requireApproval} onChange={requireApproval => set({ requireApproval })} label="دعوتنامه‌های جدید فقط بعد از تأیید کارفرما منتشر شوند" />
+      <div className="flex items-center gap-3">
+        <button
+          onClick={() =>
+            api
+              .saveStudio(studio)
+              .then(r => (onSaved(r), setMsg({ ok: true, text: 'ذخیره شد.' })))
+              .catch(e => setMsg({ ok: false, text: (e as Error).message }))
+          }
+          className="inline-flex items-center gap-2 rounded-xl btn-ink font-bold px-5 py-2.5 text-sm"
+        >
+          <Save className="w-4 h-4" /> ذخیره این بخش
+        </button>
+        {msg && <span role="status" className={`text-sm font-bold ${msg.ok ? 'text-emerald-600' : 'text-rose-600'}`}>{msg.text}</span>}
+      </div>
     </Section>
   );
 }

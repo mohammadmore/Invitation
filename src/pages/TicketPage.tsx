@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CircleCheck, MapPin, Calendar, Building, Users } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
-import { asset } from '../lib/paths';
+import { asset, inviteUrl } from '../lib/paths';
 import { hideSplash } from '../lib/splash';
 import { local } from '../lib/storage';
 import { themeColors } from '../shared/color';
@@ -85,7 +85,9 @@ export default function TicketPage({ slug, code }: { slug: string; code: string 
             <p className="text-lg font-black">{t.name}</p>
             {t.org && <p className="text-sm text-slate-500">{t.org}</p>}
           </div>
-          {t.checkedInAt ? (
+          {t.cancelled ? (
+            <p className="rounded-2xl bg-rose-50 text-rose-700 text-sm font-bold px-3 py-3">حضور شما لغو شده است؛ این بلیت فعال نیست.</p>
+          ) : t.checkedInAt ? (
             <p className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 text-emerald-700 text-sm font-bold px-3 py-1.5">
               <CircleCheck className="w-4 h-4" /> حضور شما در غرفه ثبت شد — {new Date(t.checkedInAt).toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' })}
             </p>
@@ -115,6 +117,9 @@ export default function TicketPage({ slug, code }: { slug: string; code: string 
               <Users className="w-4 h-4 shrink-0" style={{ color: colors.accentInk }} /> {t.count.toLocaleString('fa-IR')} نفر
             </p>
           </div>
+          <a href={`${inviteUrl(slug)}?r=${t.code}`} className="block text-xs font-bold underline underline-offset-4" style={{ color: colors.accentInk }}>
+            {t.cancelled ? 'دوباره می‌آیم' : 'تغییر روز یا انصراف'}
+          </a>
           <p className="text-[11px] text-slate-500 leading-relaxed">این بلیت را هنگام ورود به غرفه نشان دهید. برای دسترسی بدون اینترنت از آن اسکرین‌شات بگیرید.</p>
         </div>
       </div>

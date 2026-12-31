@@ -12,7 +12,6 @@ import {
   EyeOff,
   Home,
   Loader2,
-  Lock,
   MoreVertical,
   RotateCcw,
   Rocket,
@@ -22,11 +21,20 @@ import {
   History,
   CircleCheck,
   CopyPlus,
+  Undo2,
+  Redo2,
+  ClipboardList,
+  MessageSquare,
 } from 'lucide-react';
 import InvitationView from '../invitation/InvitationView';
-import { api, ApiError, editUrl, getAdminPassword, getMyInvitations, inviteUrl, saveMyInvitation, serverMeta, setAdminPassword, setEditAuth, updateMyInvitation, type Feedback, type RecordStatus, type RecordView } from '../lib/api';
+import { api, ApiError, editUrl, getMyInvitations, hasLogin, inviteUrl, saveMyInvitation, serverMeta, setEditAuth, updateMyInvitation, type Feedback, type RecordStatus, type RecordView } from '../lib/api';
 import { decodeSafe, useCopy, useDialog } from '../lib/browser';
-import { previewUrl, route } from '../lib/paths';
+import { clientUrl, previewUrl, reportUrl, route } from '../lib/paths';
+import LoginForm from '../lib/LoginForm';
+import { applyTemplate, stageOf, type Activity, type Brief, type Manage } from '../shared/project';
+import { BriefSection, ClientLinks, ManageModal } from '../builder/project';
+import { AutoMessages, GuestList } from '../builder/guests';
+import { TemplatesSection } from '../builder/templates';
 import { hideSplash } from '../lib/splash';
 import { local, session } from '../lib/storage';
 import { ColorModeToggle, useAdminTheme } from '../lib/adminTheme';
@@ -54,15 +62,22 @@ const STEPS = [
   { title: 'متن‌ها', preview: 2 },
   { title: 'زمان و مکان', preview: 3 },
   { title: 'نسخه انگلیسی', preview: 1 },
-  { title: 'مهمانان', preview: 3 },
+  { title: 'فرم حضور و پایان', preview: 3 },
   { title: 'لینک‌ها و کارشناس‌ها', preview: 3 },
-  { title: 'انتشار و گزارش', preview: 1 },
+  { title: 'کارفرما و انتشار', preview: 1 },
+  { title: 'مهمان‌ها و پیگیری', preview: 1 },
 ] as const;
+
+/** Left out in the simple mode unless they are in use */
+const ADVANCED_STEPS: number[] = [STEP.english, STEP.links];
+const SIMPLE_KEY = 'expo-invite-simple';
 
 function loadLocalDraft(): InvitationConfig {
   const draft = local.json<unknown>(LOCAL_DRAFT_KEY);
   return draft ? sanitizeInvitation(draft) : blankInvitation();
 }
+
+const NO_ACCESS = { ok: false, admin: false, staff: false };
 
 type LoadState = 'loading' | 'ready' | 'notfound' | 'locked' | 'error';
 type SaveState = 'idle' | 'dirty' | 'saving' | 'saved' | 'error';
@@ -77,6 +92,13 @@ interface RecordInfo {
   /** Server revision this page is based on (edit-conflict detection) */
   revision: number;
   feedback: Feedback[];
+  clientToken: string;
+  trackingOn: boolean;
+  manage: Manage;
+  brief: Brief;
+  activity: Activity[];
+  /** The client approved exactly this version */
+  approved: boolean;
 }
 
 const infoFrom = (r: RecordView, editToken?: string): RecordInfo => ({
@@ -87,6 +109,12 @@ const infoFrom = (r: RecordView, editToken?: string): RecordInfo => ({
   editToken,
   revision: r.revision,
   feedback: r.feedback,
+  clientToken: r.clientToken,
+  trackingOn: r.trackingOn,
+  manage: r.manage,
+  brief: r.brief,
+  activity: r.activity,
+  approved: r.approved,
 });
 
 const STATUS_LABEL: Record<RecordStatus, string> = { draft: 'پیش‌نویس', published: 'منتشر شده', changed: 'منتشر شده — تغییرات منتشرنشده دارد' };
@@ -126,6 +154,9 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
   const [conflict, setConflict] = useState<RecordView | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [copyOpen, setCopyOpen] = useState(false);
+  const [manageOpen, setManageOpen] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [simple, setSimple] = useState(() => local.get(SIMPLE_KEY) !== 'no');
   /** Rep card shown in the live preview while the links step is open */
   const [previewLink, setPreviewLink] = useState<{ link: PublicLinkInfo | null; t: Tracking | null }>({ link: null, t: null });
   const onPreviewLink = useCallback((link: PublicLinkInfo | null, t: Tracking | null) => setPreviewLink({ link, t }), []);
@@ -140,12 +171,20 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
     document.title = initialId ? 'ویرایش دعوتنامه' : 'ساخت دعوتنامه جدید';
     (async () => {
       const meta = await serverMeta();
-      const auth = getAdminPassword() || !meta.adminRequired ? await api.auth().catch(() => ({ ok: false, admin: false })) : { ok: false, admin: false };
-      setCanEditFooter(!meta.adminRequired || auth.admin);
+      const auth = hasLogin() || !meta.adminRequired ? await api.auth().catch(() => NO_ACCESS) : NO_ACCESS;
+      setIsAdmin(auth.admin);
+      setCanEditFooter(!meta.adminRequired || auth.staff);
 
       if (!initialId) {
         if (meta.adminRequired && !auth.ok) return setLoadState('locked');
         savedJson.current = JSON.stringify(blankInvitation());
+        const wanted = new URLSearchParams(window.location.search).get('template');
+        const template = wanted && (await api.templates().catch(() => [])).find(t => t.id === wanted);
+        if (template) {
+          // A fresh start with this design, not a mix with whatever was left in this browser.
+          setConfig(applyTemplate(blankInvitation(), template.config, true));
+          history.replaceState(null, '', window.location.pathname);
+        }
         return setLoadState('ready');
       }
 
@@ -174,6 +213,46 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
       }
     })();
   }, [initialId, setRecord]);
+
+  // ---------- undo / redo ----------
+  const undo = useRef<{ last: InvitationConfig | null; past: InvitationConfig[]; future: InvitationConfig[]; at: number; own: boolean }>({ last: null, past: [], future: [], at: 0, own: false });
+  const [undoable, setUndoable] = useState({ undo: false, redo: false });
+  useEffect(() => {
+    const u = undo.current;
+    if (loadState !== 'ready' || u.last === config) return;
+    // Quick changes in a row (typing, dragging a slider) are one step.
+    if (u.last && !u.own) {
+      if (Date.now() - u.at > 800 || !u.past.length) u.past = [...u.past, u.last].slice(-100);
+      u.future = [];
+      u.at = Date.now();
+    }
+    u.own = false;
+    u.last = config;
+    setUndoable({ undo: u.past.length > 0, redo: u.future.length > 0 });
+  }, [config, loadState]);
+  const travel = useCallback((back: boolean) => {
+    const u = undo.current;
+    const target = (back ? u.past : u.future).pop();
+    if (!target || !u.last) return;
+    (back ? u.future : u.past).push(u.last);
+    u.own = true;
+    u.at = 0;
+    setJustPublished(false);
+    setConfig(target);
+  }, []);
+  /** The page now shows another version of the invitation: undo must not lead back into the old one. */
+  const forgetUndo = () => Object.assign(undo.current, { last: null, past: [], future: [] });
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || !['KeyZ', 'KeyY'].includes(e.code)) return;
+      // Inside a text field the browser's own undo is what people expect.
+      if ((e.target as HTMLElement).closest?.('input:not([type=checkbox]):not([type=range]),textarea,select,[role=dialog]')) return;
+      e.preventDefault();
+      travel(e.code === 'KeyZ' && !e.shiftKey);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [travel]);
 
   // ---------- saving ----------
   const dirty = loadState === 'ready' && JSON.stringify(config) !== savedJson.current;
@@ -258,6 +337,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
 
   /** Load a server version into the page (after a conflict, a restore, …). */
   const adopt = useCallback((r: RecordView) => {
+    forgetUndo();
     setConfig(r.draft);
     savedJson.current = JSON.stringify(r.draft);
     setRecord(prev => infoFrom(r, prev?.editToken));
@@ -273,17 +353,22 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
       if (document.hidden || saving.current) return;
       const r = await api.getRecord(record.id).catch(() => null);
       // (a save of our own may have finished while we were asking)
-      if (!r || saving.current || r.revision <= (recordRef.current?.revision ?? 0)) return;
+      if (!r || saving.current) return;
+      // Comments, stage and the client's information don't touch the draft: always up to date.
+      setRecord(now => (now ? { ...now, feedback: r.feedback, manage: r.manage, brief: r.brief, activity: r.activity, approved: r.approved, trackingOn: r.trackingOn } : now));
+      if (r.revision <= (recordRef.current?.revision ?? 0)) return;
       if (JSON.stringify(config) === savedJson.current) adopt(r);
       else setConflict(r);
     };
     window.addEventListener('focus', check);
     document.addEventListener('visibilitychange', check);
+    const poll = window.setInterval(check, 45_000);
     return () => {
+      window.clearInterval(poll);
       window.removeEventListener('focus', check);
       document.removeEventListener('visibilitychange', check);
     };
-  }, [record, config, adopt]);
+  }, [record, config, adopt, setRecord]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -301,7 +386,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
 
   useEffect(() => {
     stepperRef.current?.children[step]?.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' });
-  }, [step]);
+  }, [step, simple]);
 
   const update: Update = useCallback((section, patch) => {
     setJustPublished(false);
@@ -320,6 +405,10 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
   }, [config, slugState, record?.publishedSlug]);
   const issuesOf = (s: number) => allIssues.filter(i => i.step === s);
 
+  const visible = STEPS.map((_, i) => i).filter(i => !simple || !ADVANCED_STEPS.includes(i) || i === step || (i === STEP.english ? config.en.enabled : !!record?.trackingOn));
+  const position = visible.indexOf(step);
+  const openFeedback = record?.feedback.filter(f => !f.approved && !f.resolved).length ?? 0;
+
   const goStep = (i: number) => {
     setStep(i);
     previewAt(STEPS[i].preview);
@@ -328,7 +417,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
   };
 
   // ---------- publish ----------
-  async function publish() {
+  async function publish(skipApproval = false) {
     setPublishError('');
     if (allIssues.length) {
       setRevealErrors(true);
@@ -340,7 +429,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
       const info = recordRef.current ?? (await save(config));
       if (!info) throw new Error('ذخیره ناموفق بود؛ اتصال اینترنت را بررسی کنید.');
       await exclusive(async () => {
-        const r = await api.publish(info.id, config, recordRef.current?.revision ?? info.revision);
+        const r = await api.publish(info.id, config, recordRef.current?.revision ?? info.revision, skipApproval);
         savedJson.current = JSON.stringify(config);
         local.remove(localEditKey(info.id));
         updateMyInvitation(info.id, { slug: r.slug });
@@ -355,6 +444,12 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
       setRevealErrors(true);
       setPublishError(err.message);
       if (err.field === 'slug') setSlugState('taken');
+      // (the last edits were saved even though publishing was refused)
+      const latest = recordRef.current && (await api.getRecord(recordRef.current.id).catch(() => null));
+      if (latest && JSON.stringify(latest.draft) === JSON.stringify(config)) {
+        savedJson.current = JSON.stringify(config);
+        setRecord(infoFrom(latest, recordRef.current!.editToken));
+      }
     } finally {
       setPublishing(false);
     }
@@ -379,6 +474,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
 
   const resetAll = () => {
     if (!confirm('همه اطلاعات واردشده در این پیش‌نویس پاک شود؟')) return;
+    forgetUndo();
     setConfig(blankInvitation());
     setRevealErrors(false);
     setSlugState('idle');
@@ -395,9 +491,13 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
   }
   if (loadState === 'notfound') return <CenteredMessage title="دعوتنامه پیدا نشد" text="ممکن است حذف شده باشد یا آدرس اشتباه باشد." />;
   if (loadState === 'error') return <CenteredMessage title="ارتباط با سرور برقرار نشد" text="اتصال اینترنت را بررسی کنید و صفحه را دوباره باز کنید." retry />;
-  if (loadState === 'locked') return <AdminGate isEdit={!!initialId} onUnlock={() => window.location.reload()} />;
+  if (loadState === 'locked') return (
+    <div className="min-h-[100dvh] flex items-center justify-center admin-bg p-6">
+      <LoginForm title={initialId ? 'برای ویرایش، وارد شوید یا لینک ویرایش را باز کنید' : 'ورود به سازنده دعوتنامه'} note={initialId ? 'اگر لینک ویرایش را گم کرده‌اید، مدیر سامانه می‌تواند لینک جدید برایتان صادر کند.' : undefined} onDone={() => window.location.reload()} />
+    </div>
+  );
 
-  const isLast = step === STEPS.length - 1;
+  const isLast = position === visible.length - 1;
   const slugLocked = !!record?.publishedSlug;
   const stepProps = { config, update, slugLocked, recordId: record?.id, issues: revealErrors ? allIssues : [], previewAt, canEditFooter };
   const shareUrl = config.slug ? inviteUrl(config.slug) : undefined;
@@ -414,17 +514,35 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
           </a>
           <div className="min-w-0">
             <h1 className="font-black text-sm sm:text-base truncate">{record ? `دعوتنامه «${config.company.name || 'بدون نام'}»` : 'ساخت دعوتنامه جدید'}</h1>
-            {record && <p className={`text-[11px] font-bold ${record.status === 'draft' ? 'text-slate-500' : record.status === 'changed' ? 'text-amber-600' : 'text-emerald-600'}`}>{STATUS_LABEL[record.status]}</p>}
+            {record && (
+              <p className={`text-[11px] font-bold truncate ${record.status === 'draft' ? 'text-slate-500' : record.status === 'changed' ? 'text-amber-600' : 'text-emerald-600'}`}>
+                {STATUS_LABEL[record.status]} <button onClick={() => setManageOpen(true)} className={`rounded-full px-2 ${stageOf(record.manage.stage).cls}`}>{stageOf(record.manage.stage).label}</button>
+              </p>
+            )}
           </div>
           <div className="flex-1" />
-          <ColorModeToggle className="text-slate-600" />
+          {openFeedback > 0 && (
+            <button onClick={() => goStep(STEP.publish)} className="inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-bold bg-amber-100 text-amber-800" title="نظرهای بررسی‌نشده کارفرما">
+              <MessageSquare className="w-4 h-4" /> {openFeedback.toLocaleString('fa-IR')}
+            </button>
+          )}
+          <button onClick={() => travel(true)} disabled={!undoable.undo} className="p-2 rounded-xl hover:bg-white/70 text-slate-600 disabled:opacity-30" title="برگرداندن آخرین تغییر (Ctrl+Z)" aria-label="برگرداندن آخرین تغییر">
+            <Undo2 className="w-5 h-5" />
+          </button>
+          <button onClick={() => travel(false)} disabled={!undoable.redo} className="hidden sm:block p-2 rounded-xl hover:bg-white/70 text-slate-600 disabled:opacity-30" title="انجام دوباره (Ctrl+Y)" aria-label="انجام دوباره">
+            <Redo2 className="w-5 h-5" />
+          </button>
+          <span className="hidden sm:block"><ColorModeToggle className="text-slate-600" /></span>
           <SaveIndicator state={saveState} error={saveError} lastSaved={lastSaved} onSave={() => save(config)} />
           {record && (
             <>
+              <button onClick={() => setManageOpen(true)} className="p-2 rounded-xl hover:bg-white/70 text-slate-600" title="مدیریت کار: مسئول، مهلت و وضعیت">
+                <ClipboardList className="w-5 h-5" />
+              </button>
               <button onClick={() => setHistoryOpen(true)} className="p-2 rounded-xl hover:bg-white/70 text-slate-600" title="تاریخچه تغییرات">
                 <History className="w-5 h-5" />
               </button>
-              <button onClick={() => setCopyOpen(true)} className="p-2 rounded-xl hover:bg-white/70 text-slate-600" title="ساخت دعوتنامه جدید از روی این دعوتنامه">
+              <button onClick={() => setCopyOpen(true)} className="hidden sm:block p-2 rounded-xl hover:bg-white/70 text-slate-600" title="ساخت دعوتنامه جدید از روی این دعوتنامه">
                 <CopyPlus className="w-5 h-5" />
               </button>
             </>
@@ -447,7 +565,8 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
         {/* Stepper: free navigation; amber marks show steps that still have missing items */}
         <nav className="max-w-7xl mx-auto px-4 pb-3 overflow-x-auto [scrollbar-width:none]">
           <ol ref={stepperRef} className="flex items-center gap-1 min-w-max">
-            {STEPS.map((s, i) => {
+            {visible.map((i, at) => {
+              const s = STEPS[i];
               const open = i < STEP.publish ? issuesOf(i).length : 0;
               const bad = open > 0 && revealErrors;
               return (
@@ -457,15 +576,28 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
                     className={`flex items-center gap-2 rounded-full pl-3 pr-1 py-1 text-xs font-bold transition ${i === step ? 'btn-ad text-white' : bad ? 'text-rose-600 hover:bg-rose-50' : 'text-slate-600 hover:bg-white/70'}`}
                   >
                     <span className={`relative w-6 h-6 rounded-full flex items-center justify-center ${i === step ? 'bg-white/25' : bad ? 'bg-rose-100' : 'bg-white/80 border border-slate-200'}`}>
-                      {(i + 1).toLocaleString('fa-IR')}
+                      {(at + 1).toLocaleString('fa-IR')}
                       {open > 0 && <span className={`absolute -top-0.5 -left-0.5 w-2.5 h-2.5 rounded-full border-2 border-white ${bad ? 'bg-rose-500' : 'bg-amber-400'}`} />}
                     </span>
                     {s.title}
                   </button>
-                  {i < STEPS.length - 1 && <span className="w-4 h-px bg-slate-300" />}
+                  {at < visible.length - 1 && <span className="w-4 h-px bg-slate-300" />}
                 </li>
               );
             })}
+            <li className="pr-2">
+              <button
+                onClick={() => {
+                  local.set(SIMPLE_KEY, simple ? 'no' : 'yes');
+                  setSimple(!simple);
+                }}
+                aria-pressed={!simple}
+                title="نسخه انگلیسی، چند لینک و کارشناس‌ها، ثبت حضور در غرفه"
+                className="rounded-full border border-dashed border-slate-400 px-3 py-1.5 text-xs font-bold text-slate-600 whitespace-nowrap"
+              >
+                {simple ? 'نمایش امکانات پیشرفته' : 'حالت ساده'}
+              </button>
+            </li>
           </ol>
         </nav>
       </header>
@@ -500,27 +632,19 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
             </div>
           )}
 
+          {step === 0 && record && record.brief.at && !record.brief.seen && (
+            <BriefSection id={record.id} brief={record.brief} config={config} onApply={setConfig} onChange={brief => setRecord(r => (r ? { ...r, brief } : r))} />
+          )}
+          {step === 0 && !record && <TemplatesSection compact onApply={setConfig} />}
           {step === 0 && <BasicsStep {...stepProps} slugState={slugState} setSlugState={setSlugState} />}
+          {step === 1 && <TemplatesSection recordId={record?.id} onApply={setConfig} />}
           {step === 1 && <BrandStep {...stepProps} />}
           {step === 2 && <MediaStep {...stepProps} />}
           {step === 3 && <TextsStep {...stepProps} />}
           {step === 4 && <EventStep {...stepProps} />}
           {step === STEP.english && <EnglishStep {...stepProps} />}
-          {step === STEP.guests && (
-            <>
-              <GuestsStep {...stepProps} />
-              <PersonalLinks baseUrl={config.slug ? inviteUrl(record?.publishedSlug || config.slug) : ''} published={!!record?.publishedSlug} />
-              {record && (
-                <NotifySection
-                  recordId={record.id}
-                  rsvpEnabled={config.rsvp.enabled}
-                  trackingHint="در حالت «چند لینک» (مرحله بعد)، اعلام حضور به کارشناسی که لینکش اعتبار را گرفته، روی شماره موبایل یا واتس‌اپ او پیامک می‌شود."
-                />
-              )}
-              {record && <CheckinSection recordId={record.id} rsvpEnabled={config.rsvp.enabled} />}
-              {record && config.rsvp.enabled && <RsvpList id={record.id} slug={config.slug} />}
-            </>
-          )}
+          {step === STEP.guests && <GuestsStep {...stepProps} />}
+          {step === STEP.follow && (record ? <FollowStep record={record} config={config} simple={simple} /> : <p className="glass rounded-3xl p-6 text-sm text-slate-600">بعد از واردکردن نام شرکت و ذخیره شدن دعوتنامه، فهرست مهمانان، پیامک‌ها و گزارش اینجاست.</p>)}
           {step === STEP.links && (
             <LinksStep recordId={record?.id} slug={config.slug} publishedSlug={record?.publishedSlug ?? ''} onEnsureSaved={async () => (await save(config))?.id ?? null} onPreview={onPreviewLink} />
           )}
@@ -533,12 +657,14 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
               justPublished={justPublished}
               publishing={publishing}
               error={publishError}
+              isAdmin={isAdmin}
               onPublish={publish}
+              onApply={setConfig}
+              onRecord={patch => setRecord(r => (r ? { ...r, ...patch } : r))}
               onUnpublish={unpublish}
               onSaveForPreview={() => save(config)}
               onHide={key => update('hidden', { [key]: true })}
               goStep={goStep}
-              onFeedbackChange={feedback => setRecord(r => (r ? { ...r, feedback } : r))}
             />
           )}
 
@@ -558,7 +684,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
           {/* Navigation */}
           <div className="fixed md:static bottom-0 inset-x-0 z-20 bg-white/80 md:bg-transparent backdrop-blur-xl border-t md:border-0 border-white p-3 md:p-0 flex items-center gap-2 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
             <button
-              onClick={() => goStep(Math.max(0, step - 1))}
+              onClick={() => goStep(visible[Math.max(0, position - 1)])}
               disabled={step === 0}
               className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl px-4 py-3 font-bold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-40"
             >
@@ -569,7 +695,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
             </button>
             <div className="flex-1" />
             {!isLast && (
-              <button onClick={() => goStep(step + 1)} className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl px-6 py-3 font-black text-white btn-ad hover:brightness-110 shadow-lg shadow-(color:--ad-ink)/20">
+              <button onClick={() => goStep(visible[position + 1])} className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl px-6 py-3 font-black text-white btn-ad hover:brightness-110 shadow-lg shadow-(color:--ad-ink)/20">
                 مرحله بعد <ArrowLeft className="w-4 h-4" />
               </button>
             )}
@@ -613,6 +739,7 @@ export default function BuilderPage({ recordId: initialId }: { recordId?: string
           }}
         />
       )}
+      {manageOpen && record && <ManageModal id={record.id} manage={record.manage} activity={record.activity} onChange={r => setRecord(now => (now ? { ...now, ...r } : now))} onClose={() => setManageOpen(false)} />}
       {historyOpen && record && <HistoryModal id={record.id} hasPublished={!!record.publishedSlug} onClose={() => setHistoryOpen(false)} onRestored={adopt} beforeRestore={async () => {
         // The draft being replaced is kept in the history – including what was typed a second ago.
         if (dirty && !(await save(config))) throw new Error('تغییرات فعلی ذخیره نشد، پس بازگردانی انجام نشد. اتصال اینترنت را بررسی کنید.');
@@ -694,43 +821,6 @@ function CenteredMessage({ title, text, retry }: { title: string; text: string; 
   );
 }
 
-function AdminGate({ isEdit, onUnlock }: { isEdit: boolean; onUnlock: () => void }) {
-  const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    setAdminPassword(password);
-    try {
-      const r = await api.auth();
-      if ((isEdit && r.admin) || (!isEdit && r.ok)) return onUnlock();
-      setError('رمز نادرست است');
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-    setAdminPassword('');
-  }
-  return (
-    <div className="min-h-[100dvh] flex items-center justify-center admin-bg p-6">
-      <form onSubmit={submit} className="glass rounded-3xl p-8 w-full max-w-sm text-center space-y-4">
-        <div className="mx-auto w-12 h-12 rounded-2xl bg-(color:--ad-ink)/15 text-(color:--ad-ink) flex items-center justify-center">
-          <Lock className="w-6 h-6" />
-        </div>
-        <h1 className="font-black text-lg">{isEdit ? 'برای ویرایش، لینک ویرایش یا رمز مدیر لازم است' : 'ورود به سازنده دعوتنامه'}</h1>
-        {isEdit && <p className="text-xs text-slate-500 leading-relaxed">اگر لینک ویرایش را گم کرده‌اید، مدیر سامانه می‌تواند لینک جدید برایتان صادر کند.</p>}
-        <input type="password" autoFocus value={password} onChange={e => setPassword(e.target.value)} placeholder="رمز مدیر" className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 outline-none focus:border-(color:--ad-ink)" />
-        {error && <p className="text-sm text-rose-600">{error}</p>}
-        <button disabled={busy} className="w-full rounded-xl btn-ad hover:brightness-110 disabled:opacity-60 text-white font-black py-3">
-          ورود
-        </button>
-      </form>
-    </div>
-  );
-}
-
 function CopyButton({ text, label = 'کپی' }: { text: string; label?: string }) {
   const c = useCopy();
   return (
@@ -750,6 +840,56 @@ function downloadText(filename: string, text: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+type FollowTab = 'guests' | 'answers' | 'messages' | 'booth' | 'report';
+
+/** Everything after the design: who is invited, what they answered, messages, the booth, the numbers. */
+function FollowStep({ record, config, simple }: { record: RecordInfo; config: InvitationConfig; simple: boolean }) {
+  const [tab, setTab] = useState<FollowTab>('guests');
+  const tabs: [FollowTab, string][] = [
+    ['guests', 'فهرست مهمانان'],
+    ['answers', 'پاسخ‌ها'],
+    ['messages', 'پیامک‌ها'],
+    ...(simple ? [] : [['booth', 'ثبت حضور در غرفه'] as [FollowTab, string]]),
+    ['report', 'گزارش'],
+  ];
+  const current = tabs.some(([t]) => t === tab) ? tab : 'guests';
+  return (
+    <>
+      <nav className="flex gap-1 overflow-x-auto" aria-label="بخش‌های پیگیری">
+        {tabs.map(([t, label]) => (
+          <button key={t} aria-current={current === t ? 'page' : undefined} onClick={() => setTab(t)} className={`rounded-xl px-4 py-2 text-sm font-bold whitespace-nowrap ${current === t ? 'btn-ad text-white' : 'glass text-slate-600'}`}>
+            {label}
+          </button>
+        ))}
+      </nav>
+      {current === 'guests' && (
+        <>
+          <GuestList recordId={record.id} config={config} publishedSlug={record.publishedSlug} />
+          {!simple && <PersonalLinks baseUrl={config.slug ? inviteUrl(record.publishedSlug || config.slug) : ''} published={!!record.publishedSlug} />}
+        </>
+      )}
+      {current === 'answers' && (config.rsvp.enabled ? <RsvpList id={record.id} slug={config.slug} /> : <p className="glass rounded-3xl p-6 text-sm text-slate-600">فرم اعلام حضور خاموش است. آن را در مرحله «فرم حضور و پایان» روشن کنید.</p>)}
+      {current === 'messages' && (
+        <>
+          <AutoMessages recordId={record.id} rsvpEnabled={config.rsvp.enabled} />
+          <NotifySection recordId={record.id} rsvpEnabled={config.rsvp.enabled} trackingHint="در حالت «چند لینک»، اعلام حضور به کارشناسی که لینکش اعتبار را گرفته، روی شماره موبایل یا واتس‌اپ او پیامک می‌شود." />
+        </>
+      )}
+      {current === 'booth' && <CheckinSection recordId={record.id} rsvpEnabled={config.rsvp.enabled} />}
+      {current === 'report' && (
+        <>
+          <Section title="گزارش نهایی" description="بازدید، پاسخ‌ها، حضور در غرفه و نظر مهمانان در یک صفحه مرتب؛ برای کارفرما چاپ یا PDF کنید.">
+            <a href={reportUrl(record.id)} target="_blank" rel="noreferrer" className="inline-flex items-center gap-2 rounded-xl btn-ad text-white text-sm font-bold px-4 py-2.5">
+              <Download className="w-4 h-4" /> باز کردن گزارش (PDF)
+            </a>
+          </Section>
+          {record.publishedSlug && <ReportSection id={record.id} config={config} />}
+        </>
+      )}
+    </>
+  );
+}
+
 function PublishStep({
   config,
   record,
@@ -763,7 +903,9 @@ function PublishStep({
   onSaveForPreview,
   onHide,
   goStep,
-  onFeedbackChange,
+  isAdmin,
+  onApply,
+  onRecord,
 }: {
   config: InvitationConfig;
   record: RecordInfo | null;
@@ -772,12 +914,14 @@ function PublishStep({
   justPublished: boolean;
   publishing: boolean;
   error: string;
-  onPublish: () => void;
+  onPublish: (skipApproval?: boolean) => void;
   onUnpublish: () => void;
   onSaveForPreview: () => Promise<RecordInfo | null>;
   onHide: (key: NonNullable<Issue['item']>) => void;
   goStep: (i: number) => void;
-  onFeedbackChange: (f: Feedback[]) => void;
+  isAdmin: boolean;
+  onApply: (fn: (c: InvitationConfig) => InvitationConfig) => void;
+  onRecord: (patch: Partial<RecordInfo>) => void;
 }) {
   const [qr, setQr] = useState('');
   const liveSlug = record?.publishedSlug || '';
@@ -800,18 +944,23 @@ function PublishStep({
   const preview = record ? previewUrl(record.id, record.previewToken) : '';
   const edit = record?.editToken ? editUrl(record.id, record.editToken) : '';
 
+  const approved = !!record?.approved;
+  const waiting = !!record?.manage.requireApproval && !approved;
+
   return (
     <>
       {/* Client preview – available at any stage */}
-      <Section title="پیش‌نمایش برای کارفرما" description="این لینک فقط‌خواندنی را برای کارفرما بفرستید تا نسخه فعلی را ببیند. موارد ناقص با کادر قرمز و عبارت «هنوز وارد نشده» نمایش داده می‌شوند؛ مهمانان هرگز این نسخه را نمی‌بینند.">
+      <Section title="لینک‌های کارفرما" description="یکی از این لینک‌ها را برای کارفرما بفرستید؛ مهمانان هرگز این صفحه‌ها را نمی‌بینند.">
         {record ? (
-          <div className="flex flex-wrap gap-2">
-            <input dir="ltr" readOnly value={preview} className="flex-1 min-w-[200px] rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-xs font-mono" onFocus={e => e.target.select()} />
-            <CopyButton text={preview} label="کپی لینک پیش‌نمایش" />
-            <a href={preview} target="_blank" rel="noreferrer" className="shrink-0 inline-flex items-center gap-1.5 rounded-xl border border-slate-300 text-xs font-bold px-3 py-2.5 hover:bg-slate-50">
-              <ExternalLink className="w-4 h-4" /> باز کردن
-            </a>
-          </div>
+          <ClientLinks
+            id={record.id}
+            clientToken={record.clientToken}
+            previewToken={record.previewToken}
+            stage={record.manage.stage}
+            company={config.company.name}
+            onTokens={onRecord}
+            onStage={stage => api.saveManage(record.id, { stage }).then(onRecord).catch(() => {})}
+          />
         ) : (
           <button
             type="button"
@@ -823,12 +972,16 @@ function PublishStep({
             }}
             className="inline-flex items-center gap-2 rounded-xl btn-ink text-sm font-bold px-4 py-2.5 disabled:opacity-60"
           >
-            {busyPreview ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />} ذخیره و ساخت لینک پیش‌نمایش
+            {busyPreview ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />} ذخیره و ساخت لینک‌ها
           </button>
         )}
       </Section>
 
-      {record && <FeedbackSection id={record.id} feedback={record.feedback} revision={record.revision} onChange={onFeedbackChange} />}
+      {record && record.brief.at && <BriefSection id={record.id} brief={record.brief} config={config} onApply={onApply} onChange={brief => onRecord({ brief })} />}
+      {record && <FeedbackSection id={record.id} feedback={record.feedback} revision={record.revision} onChange={feedback => {
+        onRecord({ feedback });
+        api.getRecord(record.id).then(r => onRecord({ approved: r.approved })).catch(() => {});
+      }} goStep={goStep} />}
 
       {liveSlug && (
         <Section title={justPublished ? 'دعوتنامه منتشر شد 🎉' : 'لینک مهمانان'} description="این لینک را برای مهمانان ارسال کنید یا کد QR را روی کارت‌های چاپی قرار دهید.">
@@ -871,7 +1024,7 @@ function PublishStep({
               onClick={() =>
                 downloadText(
                   `invite-${config.slug || record!.id}.txt`,
-                  `دعوتنامه ${config.company.name} - ${config.event.title}\n\n${url ? `لینک مهمانان:\n${url}\n\n` : ''}لینک پیش‌نمایش برای کارفرما:\n${preview}\n\nلینک ویرایش (محرمانه):\n${edit}\n`,
+                  `دعوتنامه ${config.company.name} - ${config.event.title}\n\n${url ? `لینک مهمانان:\n${url}\n\n` : ''}صفحه کارفرما:\n${clientUrl(record!.id, record!.clientToken)}\n\nپیش‌نمایش:\n${preview}\n\nلینک ویرایش (محرمانه):\n${edit}\n`,
                 )
               }
               className="shrink-0 inline-flex items-center gap-1.5 rounded-xl border border-amber-300 text-amber-900 text-xs font-bold px-3 py-2.5 hover:bg-amber-100"
@@ -943,9 +1096,29 @@ function PublishStep({
             </p>
           )}
 
+          {record && approved && (
+            <p className="text-sm text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-2xl p-3 flex items-center gap-2">
+              <CircleCheck className="w-4 h-4" /> کارفرما همین نسخه را تأیید کرده است.
+            </p>
+          )}
+          {record && !approved && record.feedback.some(f => f.approved) && (
+            <p className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-2xl p-3 flex items-center gap-2">
+              <TriangleAlert className="w-4 h-4 shrink-0" /> بعد از تأیید کارفرما، دعوتنامه تغییر کرده یا نظر تازه‌ای رسیده است.
+            </p>
+          )}
+          {waiting && (
+            <div className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-2xl p-3 space-y-2">
+              <p>انتشار این دعوتنامه به تأیید کارفرما نیاز دارد. لینک بالا را بفرستید تا همین نسخه را تأیید کند.</p>
+              {isAdmin && (
+                <button type="button" disabled={publishing} onClick={() => confirm('بدون تأیید کارفرما منتشر شود؟ این کار در فهرست کارهای انجام‌شده ثبت می‌شود.') && onPublish(true)} className="font-bold underline">
+                  انتشار بدون تأیید (فقط مدیر)
+                </button>
+              )}
+            </div>
+          )}
           <button
-            onClick={onPublish}
-            disabled={publishing}
+            onClick={() => onPublish()}
+            disabled={publishing || waiting}
             className="w-full inline-flex items-center justify-center gap-2 rounded-2xl btn-ad hover:brightness-110 disabled:opacity-60 text-white font-black py-4 shadow-lg shadow-(color:--ad-ink)/20"
           >
             {publishing ? <Loader2 className="w-5 h-5 animate-spin" /> : <Rocket className="w-5 h-5" />}
@@ -953,7 +1126,6 @@ function PublishStep({
           </button>
         </Section>
       )}
-      {record?.publishedSlug && <ReportSection id={record.id} config={config} />}
     </>
   );
 }

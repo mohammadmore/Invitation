@@ -71,6 +71,7 @@ export interface TicketInfo {
   day: string;
   count: number;
   checkedInAt: string;
+  cancelled?: boolean;
   company: string;
   event: string;
   location: string;
@@ -95,6 +96,8 @@ export interface CheckinGuest {
   checkedInAt: string;
   checkedInBy: string;
   visits: number;
+  /** Said they can't come (or cancelled) */
+  declined?: boolean;
 }
 
 export type ScanStatus = 'ok' | 'already' | 'notfound';

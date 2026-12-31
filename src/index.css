@@ -204,3 +204,56 @@ body {
   .ui-light .glass { background-color: rgb(255 255 255 / 0.94); }
   .ui-dark .glass { background-color: rgb(30 27 60 / 0.92); }
 }
+
+/* ---------------------------------------------------------------- Guest page layouts
+   Same markup for every layout; .inv-card and .inv-tile are restyled (see LAYOUTS in shared/invitation.ts). */
+.inv-formal .inv-card {
+  background: #fffdf7;
+  border: 6px double color-mix(in srgb, var(--c-accent-ink) 65%, transparent);
+  border-radius: 0.5rem;
+  backdrop-filter: none;
+}
+.inv-formal .animate-gradient-btn,
+.inv-formal .inv-tile {
+  border-radius: 0.5rem;
+}
+/* Text of the first page straight on the picture, over a fade of the background colour */
+.inv-story .inv-welcome {
+  --c-primary-ink: var(--c-story-ink);
+  --c-accent-ink: var(--c-story-accent);
+  background: none;
+  border-color: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  padding-inline: 0;
+}
+.inv-story .inv-welcome :is(.text-slate-500, .text-slate-600) {
+  color: var(--c-fg);
+}
+.inv-night .inv-card {
+  background: rgb(20 26 43 / 0.86);
+  border-color: rgb(255 255 255 / 0.14);
+  color: #e8ecf5;
+}
+.inv-night .inv-card :is(.text-slate-500, .text-slate-600, .text-slate-700):not(.no-invert) {
+  color: #b9c2d6;
+}
+.inv-night .inv-card .border-slate-200 {
+  border-color: rgb(255 255 255 / 0.16);
+}
+.inv-night .inv-tile {
+  background: rgb(20 26 43 / 0.92);
+  border-color: rgb(255 255 255 / 0.2);
+  color: #fff;
+}
+.inv-night .inv-card a:hover,
+.inv-night .inv-tile:hover {
+  background: rgb(38 47 74 / 0.95);
+}
+/* Client preview: parts that can be tapped to comment on them */
+.inv-pick [data-part] {
+  outline: 2px dashed var(--c-btn-accent);
+  outline-offset: 3px;
+  border-radius: 0.5rem;
+  cursor: pointer;
+}

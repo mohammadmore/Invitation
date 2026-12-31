@@ -1,22 +1,54 @@
-import type React from 'react';
-import { useEffect, useMemo, useState } from 'react';
-import { ExternalLink, Pencil, Plus, Trash2, Sparkles, Lock, KeyRound, LogOut, CopyPlus, Settings, Search, Eye, Users, MessageSquare, CircleCheck, ArchiveRestore, TriangleAlert } from 'lucide-react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
+import { ExternalLink, Pencil, Plus, Trash2, Sparkles, KeyRound, CalendarClock, Inbox, UserRound, LogOut, CopyPlus, Settings, Search, Eye, Users, MessageSquare, CircleCheck, ArchiveRestore, TriangleAlert } from 'lucide-react';
 import { DuplicateModal } from '../builder/panels';
 import type { CopyMode } from '../shared/invitation';
-import { api, editUrl, forgetMyInvitation, getAdminPassword, getMyInvitations, saveMyInvitation, setAdminPassword, setEditAuth, type MyInvitation, type RecordStatus, type RecordSummary, type TrashItem } from '../lib/api';
+import { api, editUrl, forgetMyInvitation, getMyInvitations, hasLogin, saveMyInvitation, setEditAuth, signOut, type MyInvitation, type RecordStatus, type RecordSummary, type TrashItem, type Who } from '../lib/api';
+import LoginForm from '../lib/LoginForm';
+import { stageOf, STAGES, type Member, type StudioTemplate } from '../shared/project';
+import { LayoutThumb } from '../builder/templates';
 import { route } from '../lib/paths';
 import { hideSplash } from '../lib/splash';
 import { ColorModeToggle, scopeClass, useAdminTheme } from '../lib/adminTheme';
 import { searchKey } from '../shared/text';
 
-type Filter = 'all' | 'draft' | 'published' | 'changed' | 'ended' | 'feedback';
+type Filter = 'all' | 'mine' | 'feedback' | 'late' | 'draft' | 'published' | 'changed' | 'ended';
+type Sort = 'updated' | 'due' | 'event';
+const SORTS: [Sort, string][] = [
+  ['updated', 'آخرین تغییر'],
+  ['due', 'نزدیک‌ترین مهلت'],
+  ['event', 'نمایشگاه'],
+];
+const today = () => new Date().toLocaleDateString('en-CA');
+const isLate = (i: RecordSummary) => !!i.due && i.due <= today() && i.stage !== 'done' && !i.ended;
+const passes = (i: RecordSummary, f: Filter, me: string) => {
+  switch (f) {
+    case 'mine':
+      return i.ownerId === me;
+    case 'feedback':
+      return i.openFeedback > 0 || i.newBrief;
+    case 'late':
+      return isLate(i);
+    case 'draft':
+      return i.status === 'draft';
+    case 'published':
+      return i.status !== 'draft' && !i.ended;
+    case 'changed':
+      return i.status === 'changed';
+    case 'ended':
+      return i.ended;
+    default:
+      return true;
+  }
+};
 const FILTERS: [Filter, string][] = [
   ['all', 'همه'],
+  ['mine', 'کارهای من'],
+  ['feedback', 'پیام جدید کارفرما'],
+  ['late', 'مهلت امروز یا گذشته'],
   ['draft', 'پیش‌نویس'],
   ['published', 'منتشرشده'],
   ['changed', 'تغییرات منتشرنشده'],
   ['ended', 'تمام‌شده'],
-  ['feedback', 'نظر جدید کارفرما'],
 ];
 
 const STATUS: Record<RecordStatus, { label: string; cls: string }> = {
@@ -34,10 +66,13 @@ export default function HomePage() {
   const [mine, setMine] = useState<MyInvitation[]>(getMyInvitations);
   const [statuses, setStatuses] = useState<Record<string, RecordStatus>>({});
   const [adminRequired, setAdminRequired] = useState(false);
-  const [isAdmin, setIsAdmin] = useState(false);
+  const [who, setWho] = useState<Who | null>(null);
+  const isAdmin = !!who?.admin;
+  const [members, setMembers] = useState<Member[]>([]);
+  const [templates, setTemplates] = useState<StudioTemplate[]>([]);
+  const [stage, setStage] = useState('');
+  const [sort, setSort] = useState<Sort>('updated');
   const [all, setAll] = useState<RecordSummary[]>([]);
-  const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
   const [issued, setIssued] = useState<{ name: string; url: string } | null>(null);
   // Markup is written dark; light mode inverts it
   const { style: palette, mode } = useAdminTheme(null, 'dark');
@@ -54,7 +89,7 @@ export default function HomePage() {
     document.title = 'سازنده دعوتنامه نمایشگاه';
     api.meta().then(m => setAdminRequired(m.adminRequired)).catch(() => {});
     (async () => {
-      if (getAdminPassword()) await loadAdmin(); // (first: an outdated password is dropped before it is sent again below)
+      if (hasLogin()) await loadAdmin(); // (first: an outdated password is dropped before it is sent again below)
       // Current status of this browser's invitations
       for (const item of getMyInvitations()) {
         setEditAuth({ id: item.id, token: item.editToken });
@@ -77,32 +112,38 @@ export default function HomePage() {
     setListLoading(true);
     try {
       const r = await api.auth();
-      setIsAdmin(r.admin);
-      if (r.admin) setAll(await api.list());
-      else setAdminPassword('');
+      if (!r.staff) return signOut();
+      setWho(r);
+      setAll(await api.list());
+      api.team().then(t => setMembers(t.members)).catch(() => {});
+      api.templates().then(setTemplates).catch(() => {});
     } catch (e) {
       // An error must not look like "there are no invitations".
-      setIsAdmin(true);
+      setWho(w => w ?? { ok: true, admin: false, staff: true, name: '', memberId: '' });
       setLoadError((e as Error).message);
     } finally {
       setListLoading(false);
     }
   }
 
-  async function login(e: React.FormEvent) {
-    e.preventDefault();
-    setAdminPassword(password);
-    try {
-      const r = await api.auth();
-      if (!r.admin) throw new Error('رمز نادرست است');
-      setError('');
-      setPassword('');
-      loadAdmin();
-    } catch (err) {
-      setAdminPassword('');
-      setError((err as Error).message);
-    }
-  }
+  // Messages from clients show up while the page is open.
+  const signedIn = !!who;
+  useEffect(() => {
+    if (!signedIn) return;
+    const refresh = () => {
+      if (!document.hidden) api.list().then(setAll).catch(() => {});
+    };
+    const t = window.setInterval(refresh, 60_000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(t);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [signedIn]);
+  const news = all.filter(i => passes(i, 'feedback', ''));
+  useEffect(() => {
+    document.title = `${news.length ? `(${news.length.toLocaleString('fa-IR')}) ` : ''}سازنده دعوتنامه نمایشگاه`;
+  }, [news.length]);
 
   async function remove(id: string, label: string, token?: string) {
     if (!confirm(`دعوتنامه «${label}» حذف شود؟\n\nلینک آن بلافاصله از دسترس مهمانان خارج می‌شود. مدیر تا ۳۰ روز می‌تواند آن را با همه پاسخ‌ها و آمار از بخش «حذف‌شده‌ها» برگرداند.`)) return;
@@ -145,27 +186,16 @@ export default function HomePage() {
     window.location.href = editUrl(r.id, r.editToken);
   }
 
+  const me = who?.memberId ?? '';
   const filtered = useMemo(() => {
     const q = searchKey(query);
-    return all.filter(i => {
-      if (q && ![i.company, i.event, i.slug, i.id].some(v => searchKey(v).includes(q))) return false;
-      switch (filter) {
-        case 'draft':
-          return i.status === 'draft';
-        case 'published':
-          return i.status !== 'draft' && !i.ended;
-        case 'changed':
-          return i.status === 'changed';
-        case 'ended':
-          return i.ended;
-        case 'feedback':
-          return i.openFeedback > 0;
-        default:
-          return true;
-      }
-    });
-  }, [all, query, filter]);
-  const countOf = (f: Filter) => all.filter(i => (f === 'all' ? true : f === 'draft' ? i.status === 'draft' : f === 'published' ? i.status !== 'draft' && !i.ended : f === 'changed' ? i.status === 'changed' : f === 'ended' ? i.ended : i.openFeedback > 0)).length;
+    const list = all.filter(i => passes(i, filter, me) && (!stage || i.stage === stage) && (!q || [i.company, i.event, i.slug, i.id].some(v => searchKey(v).includes(q))));
+    if (sort === 'due') list.sort((a, b) => (a.due || '9').localeCompare(b.due || '9'));
+    if (sort === 'event') list.sort((a, b) => a.event.localeCompare(b.event, 'fa') || a.company.localeCompare(b.company, 'fa'));
+    return list;
+  }, [all, query, filter, stage, sort, me]);
+  const countOf = (f: Filter) => all.filter(i => passes(i, f, me)).length;
+  const nameOf = (id: string) => members.find(m => m.id === id)?.name ?? '';
   const label = (company: string, event: string) => [company || 'بدون نام', event].filter(Boolean).join(' — ');
 
   return (
@@ -187,6 +217,21 @@ export default function HomePage() {
             <Plus className="w-5 h-5" />
             ساخت دعوتنامه جدید
           </a>
+          {templates.length > 0 && (
+            <div className="mt-6">
+              <p className="text-xs font-bold text-slate-400 mb-2">شروع با قالب استودیو</p>
+              <ul className="flex gap-2 overflow-x-auto pb-2 justify-center-safe">
+                {templates.map(t => (
+                  <li key={t.id} className="shrink-0 w-32">
+                    <a href={`${route('builder')}?template=${t.id}`} className="block glass rounded-2xl p-2 text-xs font-bold hover:brightness-110">
+                      <LayoutThumb layout={t.config.layout} theme={t.config.theme} />
+                      <span className="block mt-1.5 truncate">{t.name}</span>
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
 
         {mine.length > 0 && (
@@ -223,26 +268,37 @@ export default function HomePage() {
           </section>
         )}
 
-        {isAdmin ? (
+        {who ? (
           <section>
             <div className="flex items-center justify-between mb-3">
-              <h2 className="font-black text-lg">همه دعوتنامه‌ها (مدیر)</h2>
+              <h2 className="font-black text-lg">همه دعوتنامه‌ها {who.name && <span className="text-sm font-bold text-slate-400">({who.name})</span>}</h2>
               <span className="flex items-center gap-3">
-                <a href={route('settings')} className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-300 hover:text-slate-50">
-                  <Settings className="w-4 h-4" /> تنظیمات سامانه
+                <a href={route('team')} className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-300 hover:text-slate-50">
+                  <UserRound className="w-4 h-4" /> {isAdmin ? 'اعضا' : 'حساب من'}
                 </a>
+                {isAdmin && (
+                  <a href={route('settings')} className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-300 hover:text-slate-50">
+                    <Settings className="w-4 h-4" /> تنظیمات سامانه
+                  </a>
+                )}
                 <button
                   onClick={() => {
-                    setAdminPassword('');
-                    setIsAdmin(false);
+                    signOut();
+                    setWho(null);
                     setAll([]);
+                    setTemplates([]);
                   }}
                   className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-400 hover:text-slate-50"
                 >
-                  <LogOut className="w-4 h-4" /> خروج مدیر
+                  <LogOut className="w-4 h-4" /> خروج
                 </button>
               </span>
             </div>
+            {news.length > 0 && filter !== 'feedback' && (
+              <button onClick={() => setFilter('feedback')} className="w-full mb-3 flex items-center gap-2 rounded-2xl bg-amber-400/10 border border-amber-400/30 p-3 text-sm font-bold text-amber-200 text-right">
+                <Inbox className="w-5 h-5 shrink-0" /> {news.length.toLocaleString('fa-IR')} دعوتنامه پیام بررسی‌نشده از کارفرما دارد
+              </button>
+            )}
             {issued && (
               <div className="mb-3 rounded-2xl bg-amber-400/10 border border-amber-400/30 p-4 text-sm space-y-2">
                 <p className="font-bold text-amber-200">لینک ویرایش جدید «{issued.name}» (فقط یک بار نمایش داده می‌شود):</p>
@@ -265,17 +321,34 @@ export default function HomePage() {
                   <input value={query} onChange={e => setQuery(e.target.value)} placeholder="جست‌وجو در نام شرکت، نمایشگاه یا آدرس…" className="w-full glass rounded-xl pr-9 pl-3 py-2.5 text-sm outline-none focus:border-(color:--ad-ink)" />
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {FILTERS.map(([f, label]) => (
+                  {FILTERS.filter(([f]) => (f !== 'mine' || me) && (f === 'all' || f === filter || countOf(f) > 0)).map(([f, label]) => (
                     <button key={f} onClick={() => setFilter(f)} className={`rounded-full px-3 py-1 text-xs font-bold transition ${filter === f ? 'btn-ad text-white' : 'bg-slate-50/5 text-slate-300 hover:bg-slate-50/10'}`}>
                       {label} ({countOf(f).toLocaleString('fa-IR')})
                     </button>
                   ))}
                 </div>
+                <div className="flex flex-wrap gap-2 text-xs">
+                  <select value={stage} onChange={e => setStage(e.target.value)} aria-label="وضعیت کار" className="glass rounded-xl px-3 py-2 [&>option]:text-black">
+                    <option value="">همه وضعیت‌ها</option>
+                    {STAGES.map(s => (
+                      <option key={s.id} value={s.id}>
+                        {s.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select value={sort} onChange={e => setSort(e.target.value as Sort)} aria-label="مرتب‌سازی" className="glass rounded-xl px-3 py-2 [&>option]:text-black">
+                    {SORTS.map(([id, text]) => (
+                      <option key={id} value={id}>
+                        مرتب بر اساس {text}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             )}
             {all.length > 0 && filtered.length === 0 && <p className="text-slate-400 text-sm">موردی پیدا نشد.</p>}
             <ul className="space-y-2">
-              {filtered.map(item => item.damaged === 'invitation' ? (
+              {filtered.map((item, i) => item.damaged === 'invitation' ? (
                 <li key={item.id} className="flex items-start gap-3 glass rounded-2xl p-4 border border-rose-400/40">
                   <TriangleAlert className="w-5 h-5 shrink-0 text-rose-300" />
                   <div className="flex-1 min-w-0 text-sm">
@@ -289,11 +362,25 @@ export default function HomePage() {
                   </button>
                 </li>
               ) : (
-                <li key={item.id} className="flex items-center gap-2 glass rounded-2xl p-4">
-                  <div className="flex-1 min-w-0">
+                <Fragment key={item.id}>
+                {sort === 'event' && item.event !== filtered[i - 1]?.event && <li className="pt-3 text-sm font-black text-slate-300">{item.event || 'بدون نام نمایشگاه'}</li>}
+                <li className="flex flex-wrap sm:flex-nowrap items-center justify-end gap-2 glass rounded-2xl p-4">
+                  <div className="flex-1 min-w-full sm:min-w-0">
                     <p className="font-bold truncate">{label(item.company, item.event)}</p>
                     <p className="text-xs text-slate-400 flex flex-wrap items-center gap-2 mt-0.5">
+                      <span className={`text-[10px] font-bold rounded-full px-2 py-0.5 ${stageOf(item.stage).cls}`}>{stageOf(item.stage).label}</span>
                       <StatusBadge status={item.status} />
+                      {nameOf(item.ownerId) && (
+                        <span className="inline-flex items-center gap-1">
+                          <UserRound className="w-3 h-3" /> {nameOf(item.ownerId)}
+                        </span>
+                      )}
+                      {item.due && (
+                        <span className={`inline-flex items-center gap-1 ${isLate(item) ? 'font-bold text-rose-300' : ''}`}>
+                          <CalendarClock className="w-3 h-3" /> مهلت {new Date(`${item.due}T12:00:00Z`).toLocaleDateString('fa-IR', { day: 'numeric', month: 'long' })}
+                        </span>
+                      )}
+                      {item.newBrief && <span className="text-[10px] font-bold rounded-full px-2 py-0.5 bg-amber-500/20 text-amber-300">اطلاعات جدید کارفرما</span>}
                       {item.damaged === 'rsvps' && <span className="text-[10px] font-bold rounded-full px-2 py-0.5 bg-rose-500/20 text-rose-300">فایل پاسخ‌ها آسیب دیده؛ از پشتیبان برگردانید</span>}
                       {item.ended && <span className="text-[10px] font-bold rounded-full px-2 py-0.5 bg-slate-700 text-slate-300">تمام‌شده</span>}
                       {item.approved && (
@@ -331,27 +418,27 @@ export default function HomePage() {
                   <button onClick={() => setCopyFrom({ id: item.id })} className="p-2 rounded-xl hover:bg-slate-50/10" title="ساخت دعوتنامه جدید از روی این دعوتنامه">
                     <CopyPlus className="w-5 h-5" />
                   </button>
-                  <button onClick={() => resetToken(item)} className="p-2 rounded-xl hover:bg-slate-50/10" title="صدور لینک ویرایش جدید">
-                    <KeyRound className="w-5 h-5" />
-                  </button>
-                  {!mineIds.has(item.id) && (
+                  {isAdmin && (
+                    <button onClick={() => resetToken(item)} className="p-2 rounded-xl hover:bg-slate-50/10" title="صدور لینک ویرایش جدید">
+                      <KeyRound className="w-5 h-5" />
+                    </button>
+                  )}
+                  {!mineIds.has(item.id) && (isAdmin || item.ownerId === me || item.createdById === me) && (
                     <button onClick={() => remove(item.id, label(item.company, item.event))} className="p-2 rounded-xl hover:bg-red-500/20 text-red-300" title="حذف">
                       <Trash2 className="w-5 h-5" />
                     </button>
                   )}
                 </li>
+                </Fragment>
               ))}
             </ul>
-            <Trash reloadKey={trashKey} onRestored={loadAdmin} />
+            {isAdmin && <Trash reloadKey={trashKey} onRestored={loadAdmin} />}
           </section>
         ) : (
           adminRequired && (
-            <form onSubmit={login} className="flex flex-wrap items-center justify-center gap-2 text-sm">
-              <Lock className="w-4 h-4 text-slate-500" />
-              <input type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder="رمز مدیر" className="bg-slate-50/5 border border-slate-50/10 rounded-xl px-3 py-2 outline-none focus:border-(color:--ad-ink)" />
-              <button className="bg-slate-50/10 hover:bg-slate-50/20 rounded-xl px-4 py-2 font-bold">ورود مدیر</button>
-              {error && <span className="text-red-300 w-full text-center">{error}</span>}
-            </form>
+            <div className={scopeClass(mode, 'light')}>
+              <LoginForm title="ورود اعضا" onDone={loadAdmin} />
+            </div>
           )
         )}
       </div>

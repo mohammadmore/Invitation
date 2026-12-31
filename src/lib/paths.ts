@@ -26,3 +26,8 @@ export const linkUrl = (slug: string, code: string) => `${inviteUrl(slug)}/${cod
 export const repReportUrl = (id: string, repId: string, token: string) => `${window.location.origin}${route(`rep/${id}`)}?rep=${repId}#${token}`;
 export const ticketUrl = (slug: string, code: string) => `${inviteUrl(slug)}/t/${code}`;
 export const checkinUrl = (id: string, token: string) => `${window.location.origin}${route(`checkin/${id}`)}#${token}`;
+/** The client's own page: information, comments, guests and report */
+export const clientUrl = (id: string, token: string) => `${window.location.origin}${route(`client/${id}`)}#${token}`;
+/** Printable report; without a token it opens for whoever may edit the invitation */
+export const reportUrl = (id: string, token = '') => `${window.location.origin}${route(`report/${id}`)}${token ? `#${token}` : ''}`;
+export const guestUrl = (slug: string, g: { code: string; link?: string }, base = '') => `${base ? `${base}/${slug}` : inviteUrl(slug)}${g.link ? `/${g.link}` : ''}?g=${g.code}`;

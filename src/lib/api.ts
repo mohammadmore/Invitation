@@ -6,15 +6,33 @@ import type { PublicLinkInfo, PublicTracking, Tracking, TrackedLink } from '../s
 import type { NotifyLogEntry, NotifySettings, SecretField, SmsSettings } from '../shared/notify';
 import type { CheckinGuest, CheckinSettings, ScanStatus, TicketInfo } from '../shared/checkin';
 
+import type { Activity, Attachment, Brief, Feedback, Manage, Member, StudioTemplate } from '../shared/project';
+import type { Change } from '../shared/parts';
+import type { GuestView, MessageKind, Outreach, SurveyAnswer } from '../shared/guests';
+
+export type { Feedback };
 export { inviteUrl, editUrl } from './paths';
 export type { UploadKind };
 
 const ADMIN_KEY = 'expo-invite-admin';
 const MINE_KEY = 'expo-invite-mine';
 const DEVICE_KEY = 'expo-invite-device';
+const SESSION_KEY = 'expo-invite-session';
 
 export const getAdminPassword = () => session.get(ADMIN_KEY) || '';
 export const setAdminPassword = (p: string) => (p ? void session.set(ADMIN_KEY, p) : session.remove(ADMIN_KEY));
+
+/** Signed in as a member of the studio (kept in this browser until signing out) */
+export const setSession = (token: string) => (token ? void local.set(SESSION_KEY, token) : local.remove(SESSION_KEY));
+export const hasLogin = () => !!(getAdminPassword() || local.get(SESSION_KEY));
+export function signOut() {
+  setAdminPassword('');
+  setSession('');
+}
+
+/** Client pages: token sent with their uploads. */
+let clientAuth: { id: string; token: string } | null = null;
+export const setClientAuth = (a: typeof clientAuth) => (clientAuth = a);
 
 /** Credentials for the invitation currently being edited (sent with uploads/updates). */
 let editAuth: { id: string; token: string } | null = null;
@@ -27,6 +45,12 @@ function authHeaders(): Record<string, string> {
     h['x-admin-password'] = admin;
     const device = local.get(DEVICE_KEY);
     if (device) h['x-device'] = device;
+  }
+  const member = local.get(SESSION_KEY);
+  if (member) h['x-session'] = member;
+  if (clientAuth) {
+    h['x-edit-id'] = clientAuth.id;
+    h['x-access-token'] = clientAuth.token;
   }
   if (editAuth) {
     h['x-edit-id'] = editAuth.id;
@@ -74,6 +98,8 @@ async function request<T>(method: string, path: string, body?: unknown, access?:
 
 export interface ServerMeta {
   adminRequired: boolean;
+  /** Members have their own accounts */
+  team?: boolean;
   videoProcessing: boolean;
   smsReady?: boolean;
 }
@@ -94,6 +120,14 @@ export interface RecordSummary {
   rsvps: number;
   openFeedback: number;
   approved: boolean;
+  stage: string;
+  ownerId: string;
+  due: string;
+  createdById: string;
+  updatedBy: string;
+  createdAt: string;
+  startDate: string;
+  newBrief: boolean;
   /** Part of its data can't be read on the server (damaged file) */
   damaged?: 'invitation' | 'rsvps';
 }
@@ -109,22 +143,19 @@ export interface TrashItem {
   rsvps: number;
 }
 
-export interface Feedback {
-  id: string;
-  at: string;
-  name: string;
-  message: string;
-  approved: boolean;
-  revision: number;
-  resolved: boolean;
-}
-
 export interface RecordView extends RecordSummary {
   draft: InvitationConfig;
   previewToken: string;
   publishedAt: string | null;
   publishedSlug: string;
   feedback: Feedback[];
+  clientToken: string;
+  /** Several tracked links are in use */
+  trackingOn: boolean;
+  approved: boolean;
+  manage: Manage;
+  brief: Brief;
+  activity: Activity[];
 }
 
 export interface HistoryEntry {
@@ -135,6 +166,9 @@ export interface HistoryEntry {
   company: string;
   event: string;
   draft: InvitationConfig;
+  by: string;
+  /** What changed after this version */
+  changes: string[];
 }
 
 export interface Rsvp {
@@ -147,6 +181,8 @@ export interface Rsvp {
   count: number;
   guest: string;
   lang: Lang;
+  status?: 'no';
+  guestId?: string;
   link?: string;
   repId?: string;
   repName?: string;
@@ -204,8 +240,15 @@ export interface Health {
   damaged: { file: string; at: string; recovered: boolean }[];
 }
 
+export interface StudioSettings {
+  notifySms: boolean;
+  numbers: string;
+  requireApproval: boolean;
+}
+
 export interface SettingsView {
   sms: SmsSettings;
+  studio: StudioSettings;
   sentToday: number;
   damaged: boolean;
 }
@@ -227,25 +270,138 @@ async function saveLive<R, T>(path: string, body: object, view: (r: R) => Live<T
   }
 }
 
+export interface Who {
+  ok: boolean;
+  admin: boolean;
+  /** Any member of the studio (or the main admin) */
+  staff: boolean;
+  name: string;
+  memberId: string;
+  device?: string;
+}
+
+/** The guest behind a personal link or an earlier answer */
+export interface Me {
+  name: string;
+  token: string;
+  answer: { attending: boolean; day: string; count: number; ticket: string; visited: boolean } | null;
+}
+
+export interface ClientView {
+  company: string;
+  event: string;
+  logo: string;
+  theme: { primary: string; accent: string };
+  stage: string;
+  due: string;
+  status: 'draft' | 'published';
+  slug: string;
+  previewToken: string;
+  revision: number;
+  approved: boolean;
+  feedback: Feedback[];
+  brief: Brief;
+  missing: string[];
+  can: { guests: boolean; report: boolean };
+}
+
+export interface Report {
+  company: string;
+  event: string;
+  logo: string;
+  location: string;
+  booth: string;
+  dateLabel: string;
+  theme: { primary: string; accent: string };
+  at: string;
+  totals: DayCounters;
+  days: Record<string, DayCounters>;
+  checkin: boolean;
+  guests: { total: number; sent: number; opened: number; yes: number; no: number };
+  rsvp: { answers: number; people: number; declined: number; byDay: Record<string, number> };
+  visits: { total: number; people: number; walkIn: number };
+  reps: { name: string; answers: number; visits: number }[];
+  survey: SurveyAnswer[];
+  people: { name: string; org: string; phone: string; day: string; count: number; visited: boolean }[];
+}
+
+export interface GuestsView {
+  guests: GuestView[];
+  smsReady: boolean;
+  leftToday: number;
+  /** Address used in messages; '' = not configured */
+  baseUrl: string;
+}
+export interface AddedGuests {
+  added: number;
+  skipped: number;
+  full: number;
+  guests: GuestView[];
+}
+
+const at = (id: string, rest = '') => `records/${encodeURIComponent(id)}${rest}`;
+const client = (id: string, rest = '') => `client/${encodeURIComponent(id)}${rest}`;
+
 export const api = {
   meta: () => request<ServerMeta>('GET', 'meta'),
   auth: async () => {
-    const r = await request<{ ok: boolean; admin: boolean; device?: string }>('POST', 'auth');
+    const r = await request<Who>('POST', 'auth');
     // Remember this browser as one the admin has used: others' wrong passwords can't lock it out.
     if (r.device && !local.get(DEVICE_KEY)) local.set(DEVICE_KEY, r.device);
     return r;
   },
+  login: async (username: string, password: string) => {
+    const r = await request<{ session: string; member: Member; device: string }>('POST', 'auth/login', { username, password });
+    setSession(r.session);
+    if (!local.get(DEVICE_KEY)) local.set(DEVICE_KEY, r.device);
+    return r.member;
+  },
+  team: () => request<{ admin: boolean; me: string; members: Member[] }>('GET', 'team'),
+  saveMember: (id: string, m: Partial<Member> & { password?: string }) => request<Member>(id ? 'PUT' : 'POST', id ? `team/${id}` : 'team', m),
+  removeMember: (id: string) => request<{ ok: boolean }>('DELETE', `team/${id}`),
+  changePassword: async (current: string, next: string) => setSession((await request<{ session: string }>('POST', 'team/password', { current, next })).session),
+  templates: () => request<StudioTemplate[]>('GET', 'templates'),
+  saveTemplate: (recordId: string, name: string) => request<StudioTemplate[]>('POST', 'templates', { recordId, name }),
+  removeTemplate: (id: string) => request<StudioTemplate[]>('DELETE', `templates/${id}`),
+  // ----- working with the client
+  saveManage: (id: string, patch: Partial<Omit<Manage, 'client'>> & { client?: Partial<Manage['client']> }) => request<{ manage: Manage; activity: Activity[] }>('PUT', at(id, '/manage'), patch),
+  renewClientLinks: (id: string) => request<{ clientToken: string; previewToken: string }>('POST', at(id, '/client-links'), {}),
+  briefSeen: (id: string, seen = true) => request<{ brief: Brief }>('POST', at(id, '/brief/seen'), { seen }),
+  replyFeedback: (id: string, fid: string, message: string) => request<{ feedback: Feedback[] }>('POST', at(id, `/feedback/${fid}/reply`), { message }),
+  client: (id: string, token: string) => request<ClientView>('GET', client(id), undefined, token),
+  sendBrief: (id: string, token: string, brief: Omit<Brief, 'at' | 'seen'>) => request<{ brief: Brief }>('PUT', client(id, '/brief'), brief, token),
+  clientGuests: (id: string, token: string) => request<{ guests: GuestView[]; rsvps: Rsvp[] }>('GET', client(id, '/guests'), undefined, token),
+  addClientGuests: (id: string, token: string, rows: string[][]) => request<AddedGuests>('POST', client(id, '/guests'), { rows }, token),
+  removeClientGuest: (id: string, token: string, gid: string) => request<{ guests: GuestView[] }>('DELETE', client(id, `/guests/${gid}`), undefined, token),
+  /** `token`: the client's; without it, as the editor */
+  report: (id: string, token = '') => (token ? request<Report>('GET', client(id, '/report'), undefined, token) : request<Report>('GET', at(id, '/report'))),
+  // ----- guest list and messages
+  guests: (id: string) => request<GuestsView>('GET', at(id, '/guests')),
+  addGuests: (id: string, rows: string[][], link: string) => request<AddedGuests>('POST', at(id, '/guests'), { rows, link }),
+  saveGuest: (id: string, gid: string, g: { name: string; phone: string; org: string }) => request<{ guests: GuestView[] }>('PUT', at(id, `/guests/${gid}`), g),
+  removeGuests: (id: string, ids: string[]) => request<{ guests: GuestView[] }>('POST', at(id, '/guests/remove'), { ids }),
+  sendToGuests: (id: string, body: { ids: string[]; kind: MessageKind; text?: string; manual?: boolean; again?: boolean }) => request<GuestsView & { queued: number; noPhone: number }>('POST', at(id, '/guests/send'), body),
+  outreach: async (id: string) => live(await request<Outreach & { rev: number }>('GET', at(id, '/outreach'))),
+  saveOutreach: (id: string, outreach: Outreach, baseRev: number, force = false) => saveLive(at(id, '/outreach'), { outreach, baseRev, force }, (r: Outreach & { rev: number }) => live<Outreach>(r)),
+  // ----- guests
+  changeAnswer: (slug: string, token: string, body: { attending: boolean; day: string; count: number }) =>
+    request<{ attending: boolean; ticket: string }>('POST', `invitations/${encodeURIComponent(slug)}/rsvp/mine`, body, token),
+  survey: (slug: string, token: string, body: { rating: number; comment: string; name: string; rid: string }) => request<{ ok: boolean }>('POST', `invitations/${encodeURIComponent(slug)}/survey`, body, token),
   slugAvailable: (slug: string, ownId?: string) =>
     request<{ available: boolean; valid: boolean }>('GET', `slug/${encodeURIComponent(slug)}${ownId ? `?id=${encodeURIComponent(ownId)}` : ''}`),
   /** Published invitation (guests) */
-  get: (slug: string, link = '') =>
-    request<{ config: InvitationConfig; ended?: boolean; link: PublicLinkInfo | null; tracking: PublicTracking }>('GET', `invitations/${encodeURIComponent(slug)}${link ? `?link=${encodeURIComponent(link)}` : ''}`),
+  get: (slug: string, link = '', who: { g?: string; r?: string } = {}) => {
+    const q = new URLSearchParams(Object.entries({ link, g: who.g ?? '' }).filter(([, v]) => v)).toString();
+    return request<{ config: InvitationConfig; ended?: boolean; link: PublicLinkInfo | null; tracking: PublicTracking; me: Me | null }>('GET', `invitations/${encodeURIComponent(slug)}${q ? `?${q}` : ''}`, undefined, who.r);
+  },
   /** Draft preview for the client (read-only token) */
-  preview: (id: string, token: string) => request<{ config: InvitationConfig; published: boolean; updatedAt: string; revision: number }>('GET', `preview/${encodeURIComponent(id)}`, undefined, token),
-  sendFeedback: (id: string, token: string, body: { name: string; message: string; approved: boolean; revision: number }) =>
-    request<{ ok: boolean }>('POST', `preview/${encodeURIComponent(id)}/feedback`, body, token),
-  rsvp: (slug: string, body: { name: string; phone: string; org: string; day: string; count: number; guest: string; lang: Lang; rid?: string; link?: string; via?: string; utm?: string }) =>
-    request<{ ok: boolean; ticket: string }>('POST', `invitations/${encodeURIComponent(slug)}/rsvp`, body),
+  preview: (id: string, token: string) => request<{ config: InvitationConfig; published: boolean; updatedAt: string; revision: number; approved: boolean; feedback: Feedback[]; changes: Change[]; changesSince: string }>('GET', `preview/${encodeURIComponent(id)}`, undefined, token),
+  sendFeedback: (id: string, token: string, body: { name: string; message: string; approved: boolean; revision: number; part?: string; files?: Attachment[] }) =>
+    request<{ ok: boolean; outdated: boolean; approved: boolean; feedback: Feedback[] }>('POST', `preview/${encodeURIComponent(id)}/feedback`, body, token),
+  replyAsClient: (id: string, token: string, fid: string, body: { name: string; message: string; files?: Attachment[] }) =>
+    request<{ feedback: Feedback[] }>('POST', `preview/${encodeURIComponent(id)}/feedback/${fid}/reply`, body, token),
+  rsvp: (slug: string, body: { name: string; phone: string; org: string; day: string; count: number; guest: string; lang: Lang; rid?: string; link?: string; via?: string; utm?: string; g?: string; attending?: boolean }) =>
+    request<{ ok: boolean; ticket: string; key: string }>('POST', `invitations/${encodeURIComponent(slug)}/rsvp`, body),
   ticket: (slug: string, code: string) => request<TicketInfo>('GET', `invitations/${encodeURIComponent(slug)}/ticket/${encodeURIComponent(code)}`),
   checkinList: (id: string, k: string) =>
     request<{ company: string; event: string; startDate: string; endDate: string; timezone: string; theme?: { primary: string; accent: string }; guests: CheckinGuest[] }>('GET', `checkin/${encodeURIComponent(id)}`, undefined, k),
@@ -259,16 +415,16 @@ export const api = {
     saveLive(`records/${encodeURIComponent(id)}/checkin`, { checkin, baseRev, ...opts }, (r: CheckinSettings & { rev: number }) => live<CheckinSettings>(r)),
   list: () => request<RecordSummary[]>('GET', 'records'),
   getRecord: (id: string) => request<RecordView>('GET', `records/${encodeURIComponent(id)}`),
-  createRecord: (config: InvitationConfig) => request<RecordView & { editToken: string; slugConflict: boolean }>('POST', 'records', { config }),
+  createRecord: (config: InvitationConfig, stage = '') => request<RecordView & { editToken: string; slugConflict: boolean }>('POST', 'records', { config, stage }),
   saveRecord: (id: string, config: InvitationConfig, baseRevision?: number, force = false) =>
     request<RecordView & { slugConflict: boolean }>('PUT', `records/${encodeURIComponent(id)}`, { config, baseRevision, force }),
-  publish: (id: string, config: InvitationConfig, baseRevision?: number) => request<RecordView>('POST', `records/${encodeURIComponent(id)}/publish`, { config, baseRevision }),
+  publish: (id: string, config: InvitationConfig, baseRevision?: number, skipApproval = false) => request<RecordView>('POST', `records/${encodeURIComponent(id)}/publish`, { config, baseRevision, skipApproval }),
   history: (id: string) => request<HistoryEntry[]>('GET', `records/${encodeURIComponent(id)}/history`),
   restore: (id: string, source: { id: string } | { source: 'published' }) => request<RecordView>('POST', `records/${encodeURIComponent(id)}/restore`, source),
   /** Keep an edit that is about to be discarded in the history */
   snapshot: (id: string, config: InvitationConfig, baseRevision?: number) => request<{ ok: boolean }>('POST', `records/${encodeURIComponent(id)}/snapshot`, { config, baseRevision }),
   duplicate: (id: string, mode: CopyMode) => request<RecordView & { editToken: string }>('POST', `records/${encodeURIComponent(id)}/duplicate`, { mode }),
-  resolveFeedback: (id: string, fid: string, resolved: boolean) => request<{ ok: boolean }>('POST', `records/${encodeURIComponent(id)}/feedback/${fid}`, { resolved }),
+  resolveFeedback: (id: string, fid: string, resolved: boolean) => request<{ feedback: Feedback[] }>('POST', `records/${encodeURIComponent(id)}/feedback/${fid}`, { resolved }),
   rsvps: (id: string) => request<Rsvp[]>('GET', `records/${encodeURIComponent(id)}/rsvps`),
   deleteRsvp: (id: string, rid: string) => request<{ ok: boolean }>('DELETE', `records/${encodeURIComponent(id)}/rsvps/${rid}`),
   stats: (id: string) => request<Stats>('GET', `records/${encodeURIComponent(id)}/stats`),
@@ -279,6 +435,7 @@ export const api = {
   health: () => request<Health>('GET', 'health'),
   /** `clear`: stored secrets to delete (an empty field alone means "keep the stored value") */
   saveSettings: (sms: SmsSettings, clear: SecretField[] = []) => request<SettingsView>('PUT', 'settings', { sms: { ...sms, clear } }),
+  saveStudio: (studio: StudioSettings) => request<SettingsView>('PUT', 'settings', { studio }),
   testSms: (to: string, message: string) => request<{ ok: boolean; status: number; detail: string }>('POST', 'settings/test-sms', { to, message }),
   notify: (id: string) => request<{ notify: NotifySettings; rev: number; smsReady: boolean; numberFormat: 'local' | 'intl'; log: NotifyLogEntry[] }>('GET', `records/${encodeURIComponent(id)}/notify`),
   saveNotify: (id: string, notify: NotifySettings, baseRev: number, force = false) =>
@@ -301,7 +458,7 @@ let metaCache: Promise<ServerMeta> | null = null;
 export const serverMeta = () =>
   (metaCache ??= api.meta().catch(() => {
     metaCache = null; // ask again next time instead of remembering a network error
-    return { adminRequired: false, videoProcessing: false };
+    return { adminRequired: false, videoProcessing: false } as ServerMeta;
   }));
 
 export interface UploadResult {
@@ -535,7 +692,7 @@ export function forgetMyInvitation(id: string) {
 }
 
 /** Fire-and-forget visit statistics (guests only; never blocks the page). */
-export function trackEvent(slug: string, type: string, dims: { link?: string; utm?: string } = {}) {
+export function trackEvent(slug: string, type: string, dims: { link?: string; utm?: string; g?: string } = {}) {
   try {
     const url = apiUrl(`invitations/${encodeURIComponent(slug)}/event`);
     const body = JSON.stringify({ type, ...dims });

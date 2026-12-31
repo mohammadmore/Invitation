@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { MapPin, Clock, Building, Calendar as CalendarIcon, Share2, ChevronLeft, ChevronRight, Map, Volume2, VolumeX, Copy, ExternalLink, CalendarX, TriangleAlert, Phone, Mail, Globe, Send, MessageCircle, UserPlus, CircleCheck, X, Languages } from 'lucide-react';
+import { MapPin, Clock, Building, Calendar as CalendarIcon, Share2, ChevronLeft, ChevronRight, Map, Volume2, VolumeX, Copy, ExternalLink, CalendarX, TriangleAlert, Phone, Mail, Globe, Send, MessageCircle, UserPlus, CircleCheck, X, Languages, CircleX } from 'lucide-react';
 import { contactLinks, CUSTOM_FONT, fillPlaceholders, isFilled, isMissing, isShown, ITEMS, localize, safeUrl, type ContactLink, type InvitationConfig, type ItemKey, type Lang } from '../shared/invitation';
 import { dateText as dateTextOf, dayCount, eventEnded, googleCalendarUrl, icsContent, timeText as timeTextOf } from '../shared/calendar';
 import { repVcardContent, vcardContent } from '../shared/vcard';
 import type { PublicLinkInfo } from '../shared/tracking';
 import { strings } from './i18n';
-import { themeColors } from '../shared/color';
+import { ensureContrast, themeColors } from '../shared/color';
+import type { Me } from '../lib/api';
+import { AfterCard } from './AfterCard';
 import CountInput from '../lib/CountInput';
 import { copyText, useDialog } from '../lib/browser';
 import { apiUrl, asset } from '../lib/paths';
@@ -78,7 +80,13 @@ export interface InvitationViewProps {
   /** Analytics hook (published invitations only) */
   onEvent?: (type: string) => void;
   /** Send an attendance confirmation; absent in previews (nothing is stored there). Resolves to a ticket code when check-in is on. */
-  onRsvp?: (data: RsvpData) => Promise<string | void>;
+  onRsvp?: (data: RsvpData) => Promise<{ ticket: string; key: string }>;
+  /** The guest as the server knows them: personal link, or an answer given earlier on this device */
+  me?: Me | null;
+  onChangeAnswer?: (data: { attending: boolean; day: string; count: number }) => Promise<{ attending: boolean; ticket: string }>;
+  onSurvey?: (data: { rating: number; comment: string; name: string }) => Promise<unknown>;
+  /** Pick mode (client preview): a tap on a part of the page reports it instead of using it */
+  onPick?: (part: string) => void;
   /** URL of a ticket page for a code (published invitations) */
   ticketUrlOf?: (code: string) => string;
   /** Decided by the server for published invitations (the dates may be hidden there) */
@@ -92,6 +100,7 @@ export interface InvitationViewProps {
 }
 
 export interface RsvpData {
+  attending: boolean;
   name: string;
   phone: string;
   org: string;
@@ -112,6 +121,15 @@ const CONTACT_ICONS: Record<ContactLink['kind'], React.ComponentType<{ className
   telegram: Send,
 };
 
+/** Card colour of the night layout (see .inv-night in index.css) */
+const NIGHT_CARD = '#141a2b';
+
+export interface Answer {
+  attending: boolean;
+  day: string;
+  count: number;
+}
+
 /** Data-saver / very slow connection: skip the background video. */
 function prefersLowData(): boolean {
   const conn = (navigator as any).connection;
@@ -119,7 +137,7 @@ function prefersLowData(): boolean {
 }
 
 /** Exhibition days as YYYY-MM-DD (for the RSVP day picker). */
-function eventDays(start: string, end: string): string[] {
+export function eventDays(start: string, end: string): string[] {
   if (!start) return [];
   const n = Math.min(dayCount(start, end), 14);
   return Array.from({ length: n }, (_, i) => {
@@ -129,7 +147,7 @@ function eventDays(start: string, end: string): string[] {
   });
 }
 
-function dayLabel(iso: string, lang: Lang): string {
+export function dayLabel(iso: string, lang: Lang): string {
   const d = new Date(`${iso}T12:00:00Z`);
   return lang === 'en'
     ? new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', weekday: 'long', day: 'numeric', month: 'long' }).format(d)
@@ -152,6 +170,10 @@ export default function InvitationView({
   showCompanyContact = true,
   ticketUrlOf,
   ended: endedOnServer,
+  me = null,
+  onChangeAnswer,
+  onSurvey,
+  onPick,
 }: InvitationViewProps) {
   const rep = repCard ? (link?.rep ?? null) : null;
   const repName = link?.rep?.name ?? '';
@@ -175,13 +197,25 @@ export default function InvitationView({
   const lowData = useMemo(() => !embedded && typeof navigator !== 'undefined' && prefersLowData(), [embedded]);
   const rsvpKey = `rsvp-done:${config.slug}`;
   const [rsvpOpen, setRsvpOpen] = useState(false);
-  const [rsvpDone, setRsvpDone] = useState(() => !embedded && !!local.get(rsvpKey));
+  const [answer, setAnswer] = useState<Answer | null>(() => {
+    if (me) return me.answer;
+    return !embedded && !showMissing && local.get(rsvpKey) ? { attending: local.get(rsvpKey) !== 'no', day: '', count: 1 } : null;
+  });
+  const rsvpDone = !!answer?.attending;
+  /** The guest can change the answer (they have a personal link, a ticket or the key of their answer) */
+  const canChange = !!me?.answer && !me.answer.visited && !!onChangeAnswer;
   /** Booth ticket received after RSVP (kept on this device) */
   const ticketKey = `ticket:${config.slug}`;
-  const [ticket, setTicket] = useState(() => (!embedded && local.get(ticketKey)) || '');
+  const [ticket, setTicket] = useState(() => (me ? (me.answer?.ticket ?? '') : (!embedded && local.get(ticketKey)) || ''));
   const [ticketOpen, setTicketOpen] = useState(false);
   const hasMap = ready('boothMap');
-  const [step, setStep] = useState(1);
+  const ended = useMemo(() => endedOnServer ?? eventEnded(config), [endedOnServer, config]);
+  /** 1 welcome, 2 letter, 3 details, 4 booth map, 5 after the event */
+  const first = ended && config.after.enabled && !embedded ? 5 : 1;
+  const [step, setStep] = useState(first);
+  const onePage = config.layout === 'scroll' || config.layout === 'night';
+  const sections = useRef<Record<number, HTMLElement | null>>({});
+  const scrollTo = (n: number) => sections.current[n]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   const [isMusicPlaying, setIsMusicPlaying] = useState(false);
   const [isVideoLoaded, setIsVideoLoaded] = useState(false);
   const [mapState, setMapState] = useState<'loading' | 'loaded' | 'slow'>('loading');
@@ -193,7 +227,6 @@ export default function InvitationView({
   const depthRef = useRef(0);
   const toastTimer = useRef<number | undefined>(undefined);
   const isInApp = useMemo(() => !embedded && typeof navigator !== 'undefined' && IN_APP_RE.test(navigator.userAgent), [embedded]);
-  const ended = useMemo(() => endedOnServer ?? eventEnded(config), [endedOnServer, config]);
 
   // ---------- navigation (browser back button walks back through the steps) ----------
   const goTo = useCallback(
@@ -218,17 +251,20 @@ export default function InvitationView({
 
   useEffect(() => {
     if (embedded) return;
-    window.history.replaceState({ inviteStep: 1, depth: 0 }, '');
+    window.history.replaceState({ inviteStep: first, depth: 0 }, '');
     const onPop = (e: PopStateEvent) => {
       depthRef.current = typeof e.state?.depth === 'number' ? e.state.depth : 0;
-      setStep(typeof e.state?.inviteStep === 'number' ? e.state.inviteStep : 1);
+      setStep(typeof e.state?.inviteStep === 'number' ? e.state.inviteStep : first);
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
-  }, [embedded]);
+  }, [embedded, first]);
 
   useEffect(() => {
-    if (focus) setStep(focus.step === 4 && !hasMap ? 3 : focus.step);
+    if (!focus) return;
+    const target = focus.step === 4 && !hasMap ? 3 : focus.step;
+    setStep(target);
+    if (onePage && target < 4) window.setTimeout(() => scrollTo(target), 60);
   }, [focus?.key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -325,8 +361,10 @@ export default function InvitationView({
     }
   };
 
+  /** Next page, or in one-page layouts the next section. */
+  const next = (n: number) => (onePage ? scrollTo(n) : goTo(n));
   const enter = () => {
-    goTo(2);
+    next(2);
     track('enter');
     const audio = audioRef.current;
     if (!embedded && audio && audio.paused && !userMutedRef.current) startAudio().catch(() => {});
@@ -398,6 +436,10 @@ export default function InvitationView({
     '--c-btn-accent': colors.btnAccent,
     fontFamily: `'${fontFamily}', 'Vazirmatn', Tahoma, sans-serif`,
   } as React.CSSProperties;
+
+  // Cards of some layouts are dark (or see-through): brand colours used as text must stay readable there.
+  const cardStyle = { '--c-story-ink': ensureContrast(theme.primary, theme.background, 4.5), '--c-story-accent': ensureContrast(theme.accent, theme.background, 3.2) } as React.CSSProperties;
+  if (config.layout === 'night') Object.assign(cardStyle, { '--c-primary-ink': ensureContrast(theme.primary, NIGHT_CARD, 4.5), '--c-accent-ink': ensureContrast(theme.accent, NIGHT_CARD, 4.5) });
 
   const letterParagraphs = fillPlaceholders(texts.letter, L, guestName, repName)
     .split(/\n\s*\n/)
@@ -479,7 +521,17 @@ export default function InvitationView({
       dir={isEn ? 'ltr' : 'rtl'}
       lang={lang}
       style={themeStyle}
-      className={`@container ${embedded ? 'h-full overflow-y-auto overflow-x-hidden' : 'min-h-[100dvh] overflow-hidden'} flex flex-col px-5 py-2 @2xl:p-6 relative bg-(--c-bg) text-(--c-fg)`}
+      onClickCapture={
+        onPick &&
+        (e => {
+          const part = (e.target as HTMLElement).closest<HTMLElement>('[data-part]')?.dataset.part;
+          if (!part) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onPick(part);
+        })
+      }
+      className={`@container ${embedded ? 'h-full overflow-hidden' : 'min-h-[100dvh] overflow-hidden px-5 py-2 @2xl:p-6'} flex flex-col relative bg-(--c-bg) text-(--c-fg) ${onPick ? 'inv-pick' : ''}`}
     >
       {theme.font === CUSTOM_FONT && theme.customFontUrl && (
         <style>{`@font-face{font-family:'InviteCustomFont';src:url('${asset(theme.customFontUrl)}');font-display:swap;}`}</style>
@@ -492,14 +544,14 @@ export default function InvitationView({
       </div>
 
       {/* Background: poster is visible immediately (and stays when video can't autoplay, e.g. iOS Low Power Mode) */}
-      <div className="absolute inset-0 z-0 bg-(--c-bg) overflow-hidden">
+      <div className={`${onePage && !embedded ? 'fixed' : 'absolute'} inset-0 z-0 bg-(--c-bg) overflow-hidden`}>
         {poster && (
           <img
             src={poster}
             alt=""
             onError={hideOnError}
             style={{ opacity: media.videoOpacity / 100 }}
-            className="absolute inset-0 w-full h-full object-cover @3xl:blur-2xl @3xl:scale-110"
+            className={`absolute inset-0 w-full h-full object-cover ${config.layout === 'story' ? '' : '@3xl:blur-2xl @3xl:scale-110'}`}
           />
         )}
         {ready('video') && !lowData && (
@@ -514,11 +566,12 @@ export default function InvitationView({
             poster={poster || undefined}
             onCanPlay={() => setIsVideoLoaded(true)}
             style={{ opacity: isVideoLoaded ? media.videoOpacity / 100 : 0 }}
-            className="absolute inset-0 w-full h-full object-cover @3xl:object-contain transition-opacity duration-1000 ease-in-out"
+            className={`absolute inset-0 w-full h-full object-cover ${config.layout === 'story' ? '' : '@3xl:object-contain'} transition-opacity duration-1000 ease-in-out`}
           >
             <source src={asset(media.video)} type={mediaType(media.video)} />
           </video>
         )}
+        {config.layout === 'story' && step === 1 && <div className="absolute inset-0 bg-linear-to-t from-(--c-bg) from-25% via-(--c-bg)/70 via-50% to-transparent" />}
       </div>
 
       {/* Soft glows for depth */}
@@ -543,7 +596,7 @@ export default function InvitationView({
           onClick={toggleMusic}
           aria-label={isMusicPlaying ? T.mute : T.unmute}
           title={isMusicPlaying ? T.mute : T.unmute}
-          className="absolute top-6 left-6 z-50 bg-white/30 hover:bg-white/50 backdrop-blur-md p-3 rounded-full text-slate-800 transition-all shadow-md border border-white/40 flex items-center justify-center"
+          className={`${onePage && !embedded ? 'fixed' : 'absolute'} top-6 left-6 z-50 bg-white/30 hover:bg-white/50 backdrop-blur-md p-3 rounded-full text-slate-800 transition-all shadow-md border border-white/40 flex items-center justify-center`}
         >
           {isMusicPlaying ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5 text-slate-600" />}
         </button>
@@ -556,7 +609,7 @@ export default function InvitationView({
             setUserLang(next);
             if (next === 'en') track('en');
           }}
-          className="absolute top-6 right-6 z-50 bg-white/30 hover:bg-white/50 backdrop-blur-md px-3.5 py-2.5 rounded-full text-slate-800 text-xs font-black transition-all shadow-md border border-white/40 flex items-center gap-1.5"
+          className={`${onePage && !embedded ? 'fixed' : 'absolute'} top-6 right-6 z-50 bg-white/30 hover:bg-white/50 backdrop-blur-md px-3.5 py-2.5 rounded-full text-slate-800 text-xs font-black transition-all shadow-md border border-white/40 flex items-center gap-1.5`}
           style={{ fontFamily: isEn ? "'Vazirmatn', sans-serif" : undefined }}
         >
           <Languages className="w-4 h-4" />
@@ -564,12 +617,18 @@ export default function InvitationView({
         </button>
       )}
 
-      <div className="relative z-10 flex-1 flex flex-col items-center justify-center max-w-lg mx-auto w-full pb-8 pt-16 @2xl:pt-0 @2xl:pb-16">
-        <AnimatePresence mode="wait">
+      <div style={cardStyle} className={`inv-${config.layout} ${embedded ? 'absolute inset-0 z-10 overflow-y-auto overflow-x-hidden flex flex-col px-5 py-2 @2xl:p-6' : 'contents'}`}>
+      <div className={`relative z-10 flex-1 flex flex-col items-center max-w-lg mx-auto w-full pb-8 pt-16 ${onePage ? 'justify-center gap-10' : `${config.layout === 'story' && step === 1 ? 'justify-end' : 'justify-center'} @2xl:pt-0 @2xl:pb-16`}`}>
+        <AnimatePresence mode={onePage ? 'sync' : 'wait'}>
+          {step === 5 && (
+            <motion.div key="after" initial={{ opacity: 0, y: 30 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -30 }} transition={{ duration: 0.5 }} className="w-full">
+              <AfterCard config={config} T={T} logo={ready('logo') ? company.logo : ''} guestName={guestName} text={t => fillPlaceholders(t, L, guestName, repName)} onSurvey={onSurvey} onEvent={track} onOpen={() => (embedded ? setStep(1) : goTo(1))} />
+            </motion.div>
+          )}
           {/* STEP 1: WELCOME SCREEN */}
-          {step === 1 && (
-            <motion.div key="step1" initial={{ opacity: 0, scale: 0.95, y: 50 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.95, y: -50 }} transition={spring} className="text-center w-full">
-              <motion.div initial={{ opacity: 0, y: -20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.3, duration: 0.8 }} className="mb-8 relative">
+          {(step === 1 || (onePage && step < 5)) && (
+            <motion.div key="step1" ref={el => void (sections.current[1] = el)} initial={{ opacity: 0, scale: 0.95, y: 50 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.95, y: -50 }} transition={spring} className="text-center w-full">
+              <motion.div initial={{ opacity: 0, y: -20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.3, duration: 0.8 }} data-part="logo" className="mb-8 relative">
                 <div className="absolute inset-0 bg-white/20 blur-xl rounded-full" />
                 {ready('logo') ? (
                   <img src={asset(company.logo)} alt={company.name} onError={hideOnError} className="w-72 max-h-40 object-contain h-auto mx-auto drop-shadow-2xl relative z-10" />
@@ -578,21 +637,21 @@ export default function InvitationView({
                 ) : null}
               </motion.div>
 
-              <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.6, duration: 0.8 }} className="bg-white/90 backdrop-blur-xl p-5 @2xl:p-8 rounded-3xl border border-white/50 shadow-2xl">
+              <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.6, duration: 0.8 }} className="inv-card inv-welcome bg-white/90 backdrop-blur-xl p-5 @2xl:p-8 rounded-3xl border border-white/50 shadow-2xl">
                 {ended && (
                   <p className="mb-3 inline-flex items-center gap-1.5 text-xs font-bold text-amber-800 bg-amber-100 rounded-full px-3 py-1">
                     <CalendarX className="w-3.5 h-3.5" /> {T.ended}
                   </p>
                 )}
                 {guestName && <p className="mb-2 text-sm font-bold text-slate-500">{T.guestFor} {guestName}</p>}
-                <h1 className="text-3xl font-black text-(--c-primary-ink) mb-0 leading-tight relative z-10 break-words">
+                <h1 data-part="title" className="text-3xl font-black text-(--c-primary-ink) mb-0 leading-tight relative z-10 break-words">
                   {ready('badge') && <span className="block text-(--c-accent-ink) text-xl mb-2 @2xl:mb-3 font-bold">{event.badge}</span>}
                   {miss('badge') && <Missing text={ITEMS.badge.missing} className="mb-2 text-xs py-1" />}
                   {event.title || (showMissing ? <Missing text="نام نمایشگاه هنوز وارد نشده" /> : null)}
                 </h1>
 
                 {ready('eventLogo') ? (
-                  <div className="w-full flex justify-center items-center -mt-4 @2xl:-mt-5 -mb-3 @2xl:-mb-5 relative z-0">
+                  <div data-part="eventLogo" className="w-full flex justify-center items-center -mt-4 @2xl:-mt-5 -mb-3 @2xl:-mb-5 relative z-0">
                     <img src={asset(event.logo)} alt={event.title} onError={hideOnError} className="h-24 @2xl:h-28 max-w-full w-auto object-contain" />
                   </div>
                 ) : miss('eventLogo') ? (
@@ -601,7 +660,7 @@ export default function InvitationView({
                   <div className="h-4" />
                 )}
 
-                {ready('welcomeText') && <p className="text-slate-600 mb-4 @2xl:mb-6 font-medium text-lg relative z-10 break-words">{fillPlaceholders(event.welcomeText, L, guestName, repName)}</p>}
+                {ready('welcomeText') && <p data-part="welcomeText" className="text-slate-600 mb-4 @2xl:mb-6 font-medium text-lg relative z-10 break-words">{fillPlaceholders(event.welcomeText, L, guestName, repName)}</p>}
                 {miss('welcomeText') && <Missing text={ITEMS.welcomeText.missing} className="mb-4" />}
 
                 <button onClick={enter} className={`flex items-center justify-center gap-2 text-white px-8 py-4 rounded-full font-bold shadow-lg transition-all w-full ${btnPrimary}`}>
@@ -613,10 +672,10 @@ export default function InvitationView({
           )}
 
           {/* STEP 2: INVITATION MESSAGE */}
-          {step === 2 && (
-            <motion.div key="step2" initial={{ opacity: 0, scale: 0.95, y: 50 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.95, y: -50 }} transition={spring} className="bg-white/90 backdrop-blur-xl p-4 @2xl:p-6 pb-4 @2xl:pb-5 rounded-3xl border border-white/50 shadow-2xl text-slate-800 w-full relative mt-6">
+          {(step === 2 || (onePage && step < 5)) && (
+            <motion.div key="step2" data-section ref={el => void (sections.current[2] = el)} initial={{ opacity: 0, scale: 0.95, y: 50 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.95, y: -50 }} transition={spring} className="inv-card scroll-mt-16 bg-white/90 backdrop-blur-xl p-4 @2xl:p-6 pb-4 @2xl:pb-5 rounded-3xl border border-white/50 shadow-2xl text-slate-800 w-full relative mt-6">
               {ready('icon') && (
-                <div className="absolute -top-7 @2xl:-top-10 left-1/2 transform -translate-x-1/2 bg-white p-2.5 @2xl:p-3 rounded-full shadow-xl z-10">
+                <div data-part="icon" className="absolute -top-7 @2xl:-top-10 left-1/2 transform -translate-x-1/2 bg-white p-2.5 @2xl:p-3 rounded-full shadow-xl z-10">
                   <img src={asset(company.icon)} alt={company.name} onError={hideOnError} className="w-12 h-12 @2xl:w-16 @2xl:h-16 object-contain" />
                 </div>
               )}
@@ -626,7 +685,7 @@ export default function InvitationView({
                 </div>
               )}
 
-              <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.2 }} className={`space-y-2 @2xl:space-y-3 ${shown('icon') ? 'pt-8 @2xl:pt-10' : 'pt-1'}`}>
+              <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.2 }} data-part="letter" className={`space-y-2 @2xl:space-y-3 ${shown('icon') ? 'pt-8 @2xl:pt-10' : 'pt-1'}`}>
                 {guestName && <p className="text-[15px] @2xl:text-[18px] font-black text-(--c-primary-ink)">{fillPlaceholders(texts.guestGreeting, L, guestName, repName)}</p>}
                 {miss('letter') && <Missing text={ITEMS.letter.missing} className="py-8" />}
                 {(ready('letter') ? letterParagraphs : []).map((p, i) => (
@@ -636,34 +695,34 @@ export default function InvitationView({
                 ))}
               </motion.div>
 
-              <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.4 }} className="text-center pt-3 @2xl:pt-4 border-t border-slate-200 mt-3 @2xl:mt-4">
+              <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.4 }} data-part="company" className="text-center pt-3 @2xl:pt-4 border-t border-slate-200 mt-3 @2xl:mt-4">
                 {company.name ? <p className="font-bold text-(--c-primary-ink) text-sm @2xl:text-base">{company.name}</p> : showMissing && <Missing text="نام شرکت هنوز وارد نشده" />}
                 {ready('tagline') && <p className="text-xs @2xl:text-sm font-semibold text-(--c-accent-ink) mt-0.5 @2xl:mt-1">{company.tagline}</p>}
                 {miss('tagline') && <Missing text={ITEMS.tagline.missing} className="mt-1.5 text-xs py-1" />}
               </motion.div>
 
               <motion.button initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1 }} transition={{ delay: 0.6 }} onClick={() => {
-                  goTo(3);
+                  next(3);
                   track('details');
                 }} className={`mt-4 @2xl:mt-5 flex items-center justify-center gap-2 text-white px-6 @2xl:px-8 py-2.5 @2xl:py-3 rounded-full font-bold shadow-lg transition-all w-full ${btnPrimary}`}>
                 <span className="text-sm @2xl:text-base">{texts.detailsButton}</span>
                 <NextIcon className="w-4 h-4 @2xl:w-5 @2xl:h-5" />
               </motion.button>
 
-              <motion.button initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.8 }} onClick={() => goBack(1)} className="mt-3 @2xl:mt-4 text-[13px] @2xl:text-sm font-semibold text-slate-500 hover:text-slate-800 transition-colors flex items-center justify-center gap-1 mx-auto w-full">
+              {!onePage && <motion.button initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.8 }} onClick={() => goBack(1)} className="mt-3 @2xl:mt-4 text-[13px] @2xl:text-sm font-semibold text-slate-500 hover:text-slate-800 transition-colors flex items-center justify-center gap-1 mx-auto w-full">
                 <BackIcon className="w-4 h-4" />
                 {T.back}
-              </motion.button>
+              </motion.button>}
             </motion.div>
           )}
 
           {/* STEP 3: TIME & PLACE */}
-          {step >= 3 && (
-            <motion.div key="step3" initial={{ opacity: 0, scale: 0.95, y: 50 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.95, y: -50 }} transition={spring} className="w-full flex flex-col gap-4">
+          {(step === 3 || step === 4 || (onePage && step < 5)) && (
+            <motion.div key="step3" data-section ref={el => void (sections.current[3] = el)} initial={{ opacity: 0, scale: 0.95, y: 50 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.95, y: -50 }} transition={spring} className="w-full flex flex-col gap-4 scroll-mt-4">
               {(shown('date') || shown('time') || shown('location') || shown('booth')) && (
-              <div className="bg-white/90 backdrop-blur-xl p-4 @2xl:p-6 rounded-3xl border border-white/50 shadow-2xl space-y-3 @2xl:space-y-5 text-slate-800">
+              <div className="inv-card bg-white/90 backdrop-blur-xl p-4 @2xl:p-6 rounded-3xl border border-white/50 shadow-2xl space-y-3 @2xl:space-y-5 text-slate-800">
                 {shown('date') && (
-                  <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.2 }} className="flex items-center gap-3 @2xl:gap-4">
+                  <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.2 }} data-part="date" className="flex items-center gap-3 @2xl:gap-4">
                     <div className="bg-(--c-accent)/10 p-2 @2xl:p-3 rounded-2xl text-(--c-accent-ink) shrink-0">
                       <CalendarIcon className="w-5 h-5 @2xl:w-6 @2xl:h-6" />
                     </div>
@@ -672,7 +731,7 @@ export default function InvitationView({
                 )}
 
                 {shown('time') && (ready('time') || miss('time')) && (
-                  <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.4 }} className="flex items-center gap-3 @2xl:gap-4">
+                  <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.4 }} data-part="time" className="flex items-center gap-3 @2xl:gap-4">
                     <div className="bg-(--c-accent)/10 p-2 @2xl:p-3 rounded-2xl text-(--c-accent-ink) shrink-0">
                       <Clock className="w-5 h-5 @2xl:w-6 @2xl:h-6" />
                     </div>
@@ -694,17 +753,18 @@ export default function InvitationView({
                       </div>
                     )
                   ) : mapUrlShown ? (
-                    <motion.a initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.6 }} href={mapUrlShown} target="_blank" rel="noopener noreferrer" onClick={() => track('map')} className="flex items-center gap-3 @2xl:gap-4 hover:text-(--c-accent-ink) transition-colors group">
+                    <motion.a data-part="location" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.6 }} href={mapUrlShown} target="_blank" rel="noopener noreferrer" onClick={() => track('map')} className="flex items-center gap-3 @2xl:gap-4 hover:text-(--c-accent-ink) transition-colors group">
                       {locationInner}
                     </motion.a>
                   ) : (
-                    <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.6 }} className="flex items-center gap-3 @2xl:gap-4">
+                    <motion.div data-part="location" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.6 }} className="flex items-center gap-3 @2xl:gap-4">
                       {locationInner}
                     </motion.div>
                   ))}
 
                 {ready('booth') && (
                   <motion.button
+                    data-part="booth"
                     type="button"
                     disabled={!hasMap}
                     onClick={() => {
@@ -734,16 +794,20 @@ export default function InvitationView({
               </div>
               )}
 
-              <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 1 }} className="flex flex-col gap-2 @2xl:gap-3 mt-1 @2xl:mt-2">
+              <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: onePage ? 0.3 : 1 }} data-part="buttons" className="flex flex-col gap-2 @2xl:gap-3 mt-1 @2xl:mt-2">
                 {miss('boothMap') && <Missing text={ITEMS.boothMap.missing} className="py-3 mb-2" />}
-                {config.rsvp.enabled && !ended && (
-                  <button
-                    onClick={() => (rsvpDone ? ticket && setTicketOpen(true) : setRsvpOpen(true))}
-                    className={`flex items-center justify-center gap-2 w-full py-3 @2xl:py-4 px-6 rounded-2xl font-black shadow-lg transition-all mb-1 ${rsvpDone ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-white text-(--c-primary-ink) border border-white hover:-translate-y-0.5'}`}
-                  >
-                    <CircleCheck className="w-5 h-5" />
-                    {rsvpDone ? (ticket ? T.showTicket : T.rsvpDone) : T.rsvp}
-                  </button>
+                {(config.rsvp.enabled || canChange) && !ended && (
+                  <div className={`mb-1 rounded-2xl shadow-lg overflow-hidden font-black ${answer ? `border ${rsvpDone ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-50 text-slate-700 border-slate-200'}` : 'inv-tile bg-white text-(--c-primary-ink) border border-white'}`}>
+                    <button onClick={() => (rsvpDone ? (ticket ? setTicketOpen(true) : canChange && setRsvpOpen(true)) : setRsvpOpen(true))} className="flex items-center justify-center gap-2 w-full py-3 @2xl:py-4 px-6">
+                      {answer && !rsvpDone ? <CircleX className="w-5 h-5" /> : <CircleCheck className="w-5 h-5" />}
+                      {rsvpDone ? (ticket ? T.showTicket : T.rsvpDone) : answer ? T.declined : T.rsvp}
+                    </button>
+                    {canChange && (
+                      <button onClick={() => setRsvpOpen(true)} className="w-full border-t border-current/15 py-2 text-xs font-bold underline underline-offset-4">
+                        {T.changeAnswer}
+                      </button>
+                    )}
+                  </div>
                 )}
                 {hasMap && (
                   <button
@@ -759,14 +823,14 @@ export default function InvitationView({
 
                 {calendarReady && (
                   <div className="flex gap-2 @2xl:gap-3 w-full">
-                    <a href={gcalUrl} target="_blank" rel="noopener noreferrer" onClick={() => track('gcal')} className="flex flex-1 flex-col items-center justify-center gap-1.5 @2xl:gap-2 bg-white text-slate-800 py-2 @2xl:py-3 px-2 rounded-2xl font-bold transition-all shadow-lg border border-slate-100 hover:bg-slate-50 transform hover:-translate-y-1">
+                    <a href={gcalUrl} target="_blank" rel="noopener noreferrer" onClick={() => track('gcal')} className="flex flex-1 flex-col items-center justify-center gap-1.5 @2xl:gap-2 inv-tile bg-white text-slate-800 py-2 @2xl:py-3 px-2 rounded-2xl font-bold transition-all shadow-lg border border-slate-100 hover:bg-slate-50 transform hover:-translate-y-1">
                       <GoogleIcon />
                       <span className="text-[11px] @2xl:text-sm text-center leading-tight">
                         {T.gcal[0]} <br />
                         {T.gcal[1]}
                       </span>
                     </a>
-                    <a href={icsUrl} download="invite.ics" onClick={() => track('ics')} className="flex flex-1 flex-col items-center justify-center gap-1.5 @2xl:gap-2 bg-white text-slate-800 py-2 @2xl:py-3 px-2 rounded-2xl font-bold transition-all shadow-lg border border-slate-100 hover:bg-slate-50 transform hover:-translate-y-1">
+                    <a href={icsUrl} download="invite.ics" onClick={() => track('ics')} className="flex flex-1 flex-col items-center justify-center gap-1.5 @2xl:gap-2 inv-tile bg-white text-slate-800 py-2 @2xl:py-3 px-2 rounded-2xl font-bold transition-all shadow-lg border border-slate-100 hover:bg-slate-50 transform hover:-translate-y-1">
                       <AppleIcon />
                       <span className="text-[11px] @2xl:text-sm text-center leading-tight">
                         {T.ics[0]} <br />
@@ -796,7 +860,7 @@ export default function InvitationView({
                 )}
 
                 {rep && (
-                  <div className="mt-1 bg-white/95 backdrop-blur-xl rounded-2xl p-3 @2xl:p-4 shadow-lg text-slate-800 border-2 border-(--c-accent)/30">
+                  <div className="inv-card mt-1 bg-white/95 backdrop-blur-xl rounded-2xl p-3 @2xl:p-4 shadow-lg text-slate-800 border-2 border-(--c-accent)/30">
                     <p className="text-xs font-black text-(--c-accent-ink) mb-2 text-center">{T.yourRep}</p>
                     <div className="flex items-center gap-3 mb-2">
                       {rep.photo ? (
@@ -832,7 +896,7 @@ export default function InvitationView({
                 )}
 
                 {shown('contact') && contacts.length > 0 && (!rep || showCompanyContact) && (
-                  <div className="mt-1 bg-white/90 backdrop-blur-xl rounded-2xl p-3 @2xl:p-4 shadow-lg text-slate-800">
+                  <div data-part="contact" className="inv-card mt-1 bg-white/90 backdrop-blur-xl rounded-2xl p-3 @2xl:p-4 shadow-lg text-slate-800">
                     <p className="text-xs font-black text-slate-500 mb-2 text-center">{rep ? T.companyContact : T.contact}</p>
                     <div className="flex flex-wrap justify-center gap-2">
                       {contacts.map(c => {
@@ -865,21 +929,19 @@ export default function InvitationView({
                 )}
                 {miss('contact') && <Missing text={ITEMS.contact.missing} />}
 
-                <button onClick={() => goBack(2)} className="mt-2 @2xl:mt-5 text-xs @2xl:text-sm font-semibold text-(--c-fg)/70 hover:text-(--c-fg) transition-colors flex items-center justify-center gap-1 mx-auto">
+                {!onePage && <button onClick={() => goBack(2)} className="mt-2 @2xl:mt-5 text-xs @2xl:text-sm font-semibold text-(--c-fg)/70 hover:text-(--c-fg) transition-colors flex items-center justify-center gap-1 mx-auto">
                   <BackIcon className="w-4 h-4" />
                 {T.back}
-                </button>
+                </button>}
               </motion.div>
             </motion.div>
           )}
         </AnimatePresence>
       </div>
 
-      {embedded ? <AnimatePresence>{mapOverlay}</AnimatePresence> : createPortal(<AnimatePresence>{mapOverlay}</AnimatePresence>, document.body)}
-
       {/* Footer credits */}
       <AnimatePresence>
-        {footer.show && (footer.text || footer.subText) && (step === 1 || step === 3) && (
+        {footer.show && (footer.text || footer.subText) && (step === 1 || step === 3 || step === 5 || onePage) && (
           <motion.a
             href={footerUrl || undefined}
             target="_blank"
@@ -899,6 +961,9 @@ export default function InvitationView({
           </motion.a>
         )}
       </AnimatePresence>
+      </div>
+
+      {embedded ? <AnimatePresence>{mapOverlay}</AnimatePresence> : createPortal(<AnimatePresence>{mapOverlay}</AnimatePresence>, document.body)}
 
       <AnimatePresence>
         {rsvpOpen && (
@@ -909,6 +974,7 @@ export default function InvitationView({
             config={config}
             guestName={guestName}
             embedded={embedded}
+            answer={canChange ? answer : null}
             onClose={() => setRsvpOpen(false)}
             onSubmit={async data => {
               if (!onRsvp) {
@@ -916,15 +982,16 @@ export default function InvitationView({
                 showToast(isEn ? 'Preview only — nothing was saved' : 'در پیش‌نمایش ثبت نمی‌شود');
                 return;
               }
-              const code = await onRsvp(data);
-              local.set(rsvpKey, '1');
-              setRsvpDone(true);
+              const res = canChange ? await onChangeAnswer!(data) : await onRsvp(data);
+              const code = data.attending ? res.ticket : '';
+              local.set(rsvpKey, data.attending ? '1' : 'no');
+              if (code) local.set(ticketKey, code);
+              else local.remove(ticketKey);
+              setAnswer({ attending: data.attending, day: data.day, count: data.count });
               setRsvpOpen(false);
-              if (code) {
-                local.set(ticketKey, code);
-                setTicket(code);
-                setTicketOpen(true);
-              } else showToast(T.thanks);
+              setTicket(code);
+              if (code && !ticket) setTicketOpen(true);
+              else showToast(data.attending ? (canChange ? T.changed : T.thanks) : T.thanksNo);
             }}
           />
         )}
@@ -946,6 +1013,7 @@ function RsvpForm({
   lang,
   config,
   guestName,
+  answer,
   embedded,
   onClose,
   onSubmit,
@@ -954,6 +1022,8 @@ function RsvpForm({
   lang: Lang;
   config: InvitationConfig;
   guestName: string;
+  /** The answer being changed; null for a new one */
+  answer: Answer | null;
   embedded: boolean;
   onClose: () => void;
   onSubmit: (d: RsvpData) => Promise<void>;
@@ -962,8 +1032,9 @@ function RsvpForm({
   const [phone, setPhone] = useState('');
   const [org, setOrg] = useState('');
   const days = eventDays(config.event.startDate, config.event.endDate);
-  const [day, setDay] = useState(days.length === 1 ? days[0] : '');
-  const [count, setCount] = useState(1);
+  const [day, setDay] = useState(answer?.day || (days.length === 1 ? days[0] : ''));
+  const [count, setCount] = useState(answer?.count ?? 1);
+  const [attending, setAttending] = useState(answer?.attending ?? true);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [rid] = useState(randomToken);
@@ -972,11 +1043,11 @@ function RsvpForm({
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!name.trim()) return setError(T.nameRequired);
+    if (!answer && !name.trim()) return setError(T.nameRequired);
     setBusy(true);
     setError('');
     try {
-      await onSubmit({ name: name.trim(), phone: phone.trim(), org: org.trim(), day, count, guest: guestName, lang, rid });
+      await onSubmit({ attending, name: name.trim(), phone: phone.trim(), org: org.trim(), day, count, guest: guestName, lang, rid });
     } catch (e) {
       const { code, status } = e as { code?: string; status?: number };
       setError((code && T.rsvpErrors[code as keyof typeof T.rsvpErrors]) || (status === 429 ? T.tooMany : status === 0 ? T.offline : T.sendFailed));
@@ -1008,6 +1079,14 @@ function RsvpForm({
             <X className="w-5 h-5" />
           </button>
         </div>
+        <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label={T.rsvpTitle}>
+          {([true, false] as const).map(v => (
+            <button key={String(v)} type="button" role="radio" aria-checked={attending === v} onClick={() => setAttending(v)} className={`rounded-xl border-2 py-2.5 text-sm font-black ${attending === v ? (v ? 'border-emerald-500 bg-emerald-50 text-emerald-700' : 'border-rose-400 bg-rose-50 text-rose-700') : 'border-slate-200 text-slate-500'}`}>
+              {v ? T.coming : T.notComing}
+            </button>
+          ))}
+        </div>
+        {!answer && <>
         <label className="block text-xs font-bold text-slate-600">
           {T.name}
           <input value={name} onChange={e => setName(e.target.value)} maxLength={120} className={`${input} mt-1`} autoComplete="name" />
@@ -1024,7 +1103,8 @@ function RsvpForm({
             <input value={org} onChange={e => setOrg(e.target.value)} maxLength={120} className={`${input} mt-1`} autoComplete="organization" />
           </label>
         )}
-        <div className="grid grid-cols-[1fr_auto] gap-2">
+        </>}
+        {attending && <div className="grid grid-cols-[1fr_auto] gap-2">
           {days.length > 1 && (
             <label className="block text-xs font-bold text-slate-600">
               {T.day}
@@ -1042,7 +1122,7 @@ function RsvpForm({
             {T.count}
             <CountInput value={count} onChange={setCount} className={`${input} mt-1 w-24`} />
           </label>
-        </div>
+        </div>}
         {config.rsvp.note && <p className="text-[11px] text-slate-500 leading-relaxed">{config.rsvp.note}</p>}
         {error && (
           <p role="alert" className="text-xs font-bold text-rose-600">
@@ -1050,7 +1130,7 @@ function RsvpForm({
           </p>
         )}
         <button disabled={busy} className="w-full rounded-2xl py-3 font-black text-white animate-gradient-btn disabled:opacity-60">
-          {T.submit}
+          {answer ? T.saveAnswer : attending ? T.submit : T.submitNo}
         </button>
       </motion.form>
     </motion.div>

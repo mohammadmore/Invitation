@@ -5,6 +5,7 @@ import {
   CUSTOM_FONT,
   FONTS,
   ITEMS,
+  LAYOUTS,
   LIMITS,
   PALETTES,
   PRESET_MUSIC,
@@ -26,6 +27,7 @@ import { colorWarnings } from '../shared/color';
 import { api } from '../lib/api';
 import { asset, route } from '../lib/paths';
 import JalaliDatePicker from './JalaliDatePicker';
+import { LayoutThumb } from './templates';
 import { AudioPreview, ChoiceCard, ColorInput, Field, ImageUpload, Section, Slider, SuggestButton, TextArea, TextInput, Toggle, UploadButton, UrlInput, type HideProps } from './ui';
 
 export type Update = <K extends keyof InvitationConfig>(section: K, patch: InvitationConfig[K] extends object ? Partial<InvitationConfig[K]> : InvitationConfig[K]) => void;
@@ -265,6 +267,20 @@ export function BrandStep({ config, update, issues, previewAt }: StepProps) {
           onChange={shareImage => update('company', { shareImage })}
           maxImageDim={1200}
         />
+      </Section>
+
+      <Section title="چیدمان" description="محتوا در همه چیدمان‌ها یکی است؛ هر وقت خواستید عوضش کنید." onFocusCapture={() => previewAt(1)}>
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+          {LAYOUTS.map(l => (
+            <ChoiceCard key={l.id} selected={config.layout === l.id} onClick={() => update('layout', l.id)} className="p-2 flex flex-col gap-2">
+              <LayoutThumb layout={l.id} theme={theme} />
+              <span>
+                <span className="block text-sm font-bold text-slate-900">{l.label}</span>
+                <span className="block text-[11px] text-slate-500 leading-relaxed">{l.hint}</span>
+              </span>
+            </ChoiceCard>
+          ))}
+        </div>
       </Section>
 
       <Section title="رنگ‌های سیستم" description="یکی از ترکیب‌های آماده را انتخاب کنید یا رنگ‌های سازمانی کارفرما را دستی وارد کنید." onFocusCapture={() => previewAt(1)}>
@@ -759,7 +775,7 @@ export function EnglishStep({ config, update, issues }: StepProps) {
 
 // ------------------------------------------------------------------ 7. guests
 
-export function GuestsStep({ config, update, previewAt }: StepProps) {
+export function GuestsStep({ config, update, issues, previewAt }: StepProps) {
   const r = config.rsvp;
   return (
     <>
@@ -787,6 +803,32 @@ export function GuestsStep({ config, update, previewAt }: StepProps) {
             <Field label="توضیح حریم خصوصی زیر فرم" hint="به مهمان بگویید اطلاعاتش برای چه استفاده می‌شود.">
               <TextArea rows={2} maxLength={LIMITS.text} value={r.note} onChange={e => update('rsvp', { note: e.target.value })} />
             </Field>
+          </>
+        )}
+      </Section>
+
+      <Section title="بعد از رویداد" description="وقتی نمایشگاه تمام شد، همان لینک به‌جای دعوت این صفحه را نشان می‌دهد." onFocusCapture={() => previewAt(config.after.enabled ? 5 : 1)}>
+        <Toggle checked={config.after.enabled} onChange={enabled => (update('after', { enabled }), previewAt(enabled ? 5 : 1))} label="نمایش پیام تشکر بعد از پایان نمایشگاه" />
+        {config.after.enabled && (
+          <>
+            <Field label="عنوان">
+              <TextInput value={config.after.title} maxLength={LIMITS.short} onChange={e => update('after', { title: e.target.value })} aria-label="عنوان پیام تشکر" />
+            </Field>
+            <Field label="متن" hint="{company} و {event} با نام شرکت و نمایشگاه جایگزین می‌شود.">
+              <TextArea rows={3} maxLength={LIMITS.text} value={config.after.message} onChange={e => update('after', { message: e.target.value })} aria-label="متن پیام تشکر" />
+            </Field>
+            <Field label="کاتالوگ" hint="فایل PDF (حداکثر ۲۵ مگابایت) یا لینک. اگر فایل بگذارید، لینک نادیده گرفته می‌شود.">
+              {config.after.catalogFile ? (
+                <p className="text-sm flex items-center gap-3">
+                  <a href={asset(config.after.catalogFile)} target="_blank" rel="noreferrer" className="font-bold underline">فایل بارگذاری‌شده</a>
+                  <button type="button" onClick={() => update('after', { catalogFile: '' })} className="text-xs font-bold text-rose-600">حذف</button>
+                </p>
+              ) : (
+                <UploadButton kind="doc" label="بارگذاری کاتالوگ" onUploaded={u => update('after', { catalogFile: u.url })} />
+              )}
+            </Field>
+            {!config.after.catalogFile && <UrlInput label="لینک کاتالوگ" value={config.after.catalogUrl} onChange={catalogUrl => update('after', { catalogUrl })} forceError={!!issueFor(issues, 'after.catalogUrl')} />}
+            <Toggle checked={config.after.survey} onChange={survey => update('after', { survey })} label="پرسیدن امتیاز و نظر مهمان" />
           </>
         )}
       </Section>

@@ -33,15 +33,22 @@ import {
   renderTemplate,
   sanitizeNotify,
   sanitizeSmsSettings,
-  type NotifySettings,
   type SmsSettings,
 } from '../src/shared/notify';
+import { changesBetween } from '../src/shared/parts';
+import { DEFAULT_OUTREACH, GUEST_CODE_RE, sanitizeOutreach } from '../src/shared/guests';
+import { DEFAULT_MANAGE, EMPTY_BRIEF, sanitizeBrief, sanitizeManage, type Member } from '../src/shared/project';
 import { chooseDataDir, passwordFromFile } from './setup';
+import { createGuestLists } from './guestList';
+import { createTeam } from './team';
+import { attending, type FeedbackRecord, type InvitationRecord, type LiveRecord, type Rsvp, type Snapshot } from './types';
+import { projectRoutes } from './project';
+import { guestRoutes } from './guests';
 import { createSmsQueue } from './smsQueue';
 import { createStats, statTotals, type DayStats } from './stats';
 import { cleanTmp, createLocks, DamagedFileError, damagedFiles, mapLimit, readJson, writeJson } from './store';
 import { isRealDate, phoneKey, searchKey, smsSafeName } from '../src/shared/text';
-import { newTicketCode, sanitizeCheckin, TICKET_RE, type CheckinGuest, type CheckinSettings, type TicketInfo } from '../src/shared/checkin';
+import { newTicketCode, sanitizeCheckin, TICKET_RE, type CheckinGuest, type TicketInfo } from '../src/shared/checkin';
 import { extOf, NEEDS_TRANSCODE, UPLOAD_RULES, type UploadKind } from '../src/shared/uploads';
 
 // Node 18 has no global WebCrypto by default; shared code (src/shared/tracking.ts) uses it.
@@ -68,6 +75,9 @@ const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const OPS_DIR = path.join(DATA_DIR, 'checkin-ops');
 const TRASH_DIR = path.join(DATA_DIR, 'trash');
 const LOCKS_DIR = path.join(DATA_DIR, 'locks');
+const GUESTS_DIR = path.join(DATA_DIR, 'guests');
+const SURVEY_DIR = path.join(DATA_DIR, 'surveys');
+const TEMPLATES_FILE = path.join(DATA_DIR, 'templates.json');
 const ALLOW_OPEN_ACCESS = process.env.ALLOW_OPEN_ACCESS === 'true';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || (isProd && !ALLOW_OPEN_ACCESS ? passwordFromFile(DATA_DIR) : '');
 const UPLOAD_QUOTA_MB = Number(process.env.UPLOAD_QUOTA_MB) || 3000;
@@ -79,7 +89,7 @@ const TRUST_PROXY = process.env.TRUST_PROXY ?? 'loopback';
 
 if (isProd && !ADMIN_PASSWORD && !ALLOW_OPEN_ACCESS) throw new Error('no admin password'); // (can't happen: one was just created)
 
-for (const dir of [INVITES_DIR, RSVP_DIR, STATS_DIR, NOTIFY_DIR, UPLOADS_DIR, OPS_DIR, TRASH_DIR, LOCKS_DIR]) mkdirSync(dir, { recursive: true });
+for (const dir of [INVITES_DIR, RSVP_DIR, STATS_DIR, NOTIFY_DIR, UPLOADS_DIR, OPS_DIR, TRASH_DIR, LOCKS_DIR, GUESTS_DIR, SURVEY_DIR]) mkdirSync(dir, { recursive: true });
 
 /** Named locks shared by all processes that use this data folder. */
 const withLock = createLocks(LOCKS_DIR);
@@ -98,56 +108,8 @@ const ffmpegAvailable = (() => {
 // working copy ("draft", may be incomplete) and the version guests see
 // ("published", only ever written after full validation).
 
-interface InvitationRecord {
-  id: string;
-  draft: InvitationConfig;
-  published: InvitationConfig | null;
-  publishedAt: string | null;
-  editTokenHash: string;
-  /** Read-only token for the client preview link (shows missing items in red) */
-  previewToken: string;
-  createdAt: string;
-  updatedAt: string;
-  /** Increases on every change; used to detect two people editing at once */
-  revision: number;
-  /** Earlier versions of the draft (newest first) */
-  history: Snapshot[];
-  /** Comments / approvals left by the client on the preview link */
-  feedback: Feedback[];
-  /** Sales reps, tracked links and their options – live, not part of draft/publish */
-  tracking: Tracking;
-  /** SMS notification rules for attendance confirmations – live */
-  notify: NotifySettings;
-  /** Booth check-in (tickets + staff scanner) – live */
-  checkin: CheckinSettings;
-  /** Increase with every change of the live settings above (edit-conflict detection) */
-  liveRev: { tracking: number; notify: number; checkin: number };
-}
-
-interface Snapshot {
-  at: string;
-  /** conflict: an edit that lost against someone else's save, kept for recovery */
-  kind: 'auto' | 'publish' | 'before-restore' | 'conflict';
-  revision: number;
-  draft: InvitationConfig;
-}
-
-interface Feedback {
-  id: string;
-  at: string;
-  name: string;
-  message: string;
-  approved: boolean;
-  /** Draft revision the client was looking at */
-  revision: number;
-  resolved: boolean;
-}
-
 const HISTORY_MAX = 40;
 const HISTORY_EVERY_MS = 10 * 60_000;
-
-/** A record without its history: all that guests, reps and booth staff ever need. */
-type LiveRecord = Omit<InvitationRecord, 'history'>;
 
 const ID_RE = /^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])$/;
 const sha256 = (s: string) => crypto.createHash('sha256').update(s).digest('hex');
@@ -158,16 +120,57 @@ const recordExists = async (id: string) => !!(await fs.stat(fileFor(id)).catch((
 
 const claimedSlug = (r: LiveRecord) => r.published?.slug || (SLUG_RE.test(r.draft.slug) ? r.draft.slug : '');
 
-const NO_LIVE_REV = { tracking: 0, notify: 0, checkin: 0 };
+const NO_LIVE_REV = { tracking: 0, notify: 0, checkin: 0, outreach: 0 };
+
+/** A new, unpublished invitation. */
+const newRecord = (draft: InvitationConfig, editToken: string, by: Actor | null, extra: Partial<InvitationRecord> = {}): InvitationRecord => {
+  const now = new Date().toISOString();
+  return {
+    id: newId(),
+    draft,
+    published: null,
+    publishedAt: null,
+    editTokenHash: sha256(editToken),
+    previewToken: newToken(),
+    clientToken: newToken(),
+    createdAt: now,
+    updatedAt: now,
+    revision: 1,
+    history: [],
+    feedback: [],
+    tracking: emptyTracking(),
+    notify: { ...DEFAULT_NOTIFY },
+    checkin: sanitizeCheckin({}, newToken),
+    outreach: structuredClone(DEFAULT_OUTREACH),
+    liveRev: { ...NO_LIVE_REV },
+    manage: { ...structuredClone(DEFAULT_MANAGE), ownerId: by?.id ?? '' },
+    brief: structuredClone(EMPTY_BRIEF),
+    createdById: by?.id ?? '',
+    updatedBy: by?.name ?? '',
+    activity: [{ at: now, by: by?.name ?? '', what: 'ساخت دعوتنامه' }],
+    clientSeen: null,
+    ...extra,
+  };
+};
 
 function parseRecord(id: string, raw: any): LiveRecord {
   // Tokens missing from files of earlier versions: derived, so they stay the same on every read.
   const derived = (kind: string) => sha256(`${kind}:${id}:${raw.editTokenHash}`).slice(0, 32);
   const checkin = (c: unknown) => sanitizeCheckin(c, () => derived('staff'));
+  const project = {
+    clientToken: raw.clientToken || derived('client'),
+    outreach: sanitizeOutreach(raw.outreach),
+    manage: sanitizeManage(raw.manage),
+    brief: sanitizeBrief(raw.brief),
+    createdById: String(raw.createdById ?? ''),
+    updatedBy: String(raw.updatedBy ?? ''),
+    activity: Array.isArray(raw.activity) ? raw.activity : [],
+    clientSeen: raw.clientSeen?.draft ? { at: String(raw.clientSeen.at), revision: Number(raw.clientSeen.revision) || 0, draft: sanitizeInvitation(raw.clientSeen.draft) } : null,
+  };
   if (!raw.draft && raw.config) {
     // Migrate the earlier format ({ config, editTokenHash }): it was published.
     const config = sanitizeInvitation(raw.config);
-    return { id, draft: config, published: config, publishedAt: raw.updatedAt, editTokenHash: raw.editTokenHash, previewToken: derived('preview'), createdAt: raw.createdAt, updatedAt: raw.updatedAt, revision: 1, feedback: [], tracking: emptyTracking(), notify: { ...DEFAULT_NOTIFY }, checkin: checkin({}), liveRev: { ...NO_LIVE_REV } };
+    return { id, draft: config, published: config, publishedAt: raw.updatedAt, editTokenHash: raw.editTokenHash, previewToken: derived('preview'), createdAt: raw.createdAt, updatedAt: raw.updatedAt, revision: 1, feedback: [], tracking: emptyTracking(), notify: { ...DEFAULT_NOTIFY }, checkin: checkin({}), liveRev: { ...NO_LIVE_REV }, ...project };
   }
   return {
     id,
@@ -184,6 +187,7 @@ function parseRecord(id: string, raw: any): LiveRecord {
     notify: sanitizeNotify(raw.notify),
     checkin: checkin(raw.checkin),
     liveRev: { ...NO_LIVE_REV, ...(raw.liveRev ?? {}) },
+    ...project,
   };
 }
 
@@ -296,12 +300,23 @@ async function writeRecord(rec: InvitationRecord) {
 const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 /** Keep the previous draft in the history (at most one automatic snapshot per 10 minutes). */
-function withHistory(rec: InvitationRecord, kind: Snapshot['kind'], force = false): Snapshot[] {
+function withHistory(rec: InvitationRecord, kind: Snapshot['kind'], force = false, by = rec.updatedBy): Snapshot[] {
   const last = rec.history[0];
   if (last && sameJson(last.draft, rec.draft)) return rec.history;
   if (!force && kind === 'auto' && last && Date.now() - Date.parse(last.at) < HISTORY_EVERY_MS) return rec.history;
-  return [{ at: new Date().toISOString(), kind, revision: rec.revision, draft: rec.draft }, ...rec.history].slice(0, HISTORY_MAX);
+  return [{ at: new Date().toISOString(), kind, revision: rec.revision, draft: rec.draft, by }, ...rec.history].slice(0, HISTORY_MAX);
 }
+const ACTIVITY_MAX = 150;
+const EDIT_LOG_GAP_MS = 30 * 60_000;
+/** Add a line to the invitation's log. Edits by the same person in a row are one line. */
+function withActivity(rec: LiveRecord, by: string, what: string): Pick<InvitationRecord, 'activity' | 'updatedBy'> {
+  const at = new Date().toISOString();
+  const last = rec.activity[0];
+  const repeat = what === EDITED && last?.what === EDITED && last.by === by && Date.now() - Date.parse(last.at) < EDIT_LOG_GAP_MS;
+  return { updatedBy: by, activity: repeat ? rec.activity : [{ at, by, what }, ...rec.activity].slice(0, ACTIVITY_MAX) };
+}
+const EDITED = 'ویرایش';
+
 /** Identifies a history entry; unlike its position it doesn't change when newer ones are added. */
 const snapshotId = (h: Snapshot) => sha256(`${h.at}|${h.kind}|${h.revision}|${JSON.stringify(h.draft)}`).slice(0, 16);
 
@@ -349,6 +364,12 @@ async function collectGarbage(graceMs = UPLOAD_GRACE_DAYS * 86_400_000, only?: S
       uploadsBytes = await dirSize(UPLOADS_DIR);
       return;
     }
+  }
+  try {
+    uploadsIn(JSON.stringify((await readJson(TEMPLATES_FILE)) ?? '')).forEach(u => used.add(u));
+  } catch {
+    console.warn('[gc] skipped: templates.json is damaged');
+    return;
   }
   for (const key of await fs.readdir(TRASH_DIR)) uploadsIn(await fs.readFile(path.join(TRASH_DIR, key, 'invitation.json'), 'utf8').catch(() => '')).forEach(u => used.add(u));
   const now = Date.now();
@@ -419,8 +440,17 @@ function adminFailKey(req: Request) {
   return id && sig && deviceSecret && safeEqual(sig, signDevice(id)) ? `adminfail:device:${id}` : `adminfail:ip:${clientIp(req)}`;
 }
 
+/** Who is making the request: a member, or the holder of the main admin password (id ''). */
+interface Actor {
+  id: string;
+  name: string;
+  role: Member['role'];
+}
+const team = createTeam({ file: path.join(DATA_DIR, 'team.json'), withLock, secret: () => deviceSecret, sig: fileSig });
+const members = new WeakMap<Request, Member>();
 const adminCache = new WeakMap<Request, boolean>();
-function isAdmin(req: Request): boolean {
+const isAdmin = (req: Request) => members.get(req)?.role === 'admin' || hasAdminPassword(req);
+function hasAdminPassword(req: Request): boolean {
   const cached = adminCache.get(req);
   if (cached !== undefined) return cached;
   const given = String(req.get('x-admin-password') || '');
@@ -433,13 +463,22 @@ function isAdmin(req: Request): boolean {
   return ok;
 }
 /** Creating invitations / uploading is open only when no ADMIN_PASSWORD is configured (dev or ALLOW_OPEN_ACCESS). */
-const canCreate = (req: Request) => !ADMIN_PASSWORD || isAdmin(req);
+const canCreate = (req: Request) => !ADMIN_PASSWORD || isStaff(req);
+/** Any member of the studio */
+const isStaff = (req: Request) => members.has(req) || isAdmin(req);
+const actorOf = (req: Request): Actor | null => members.get(req) ?? (isAdmin(req) ? { id: '', name: 'مدیر اصلی', role: 'admin' } : null);
+const byOf = (req: Request) => actorOf(req)?.name ?? '';
 const canEditFooter = canCreate;
 function canEdit(req: Request, rec: LiveRecord): boolean {
   // First the edit link (a long random token nobody can guess, so there is nothing to lock out):
   // with a valid one, an outdated admin password in the same browser isn't counted as an attempt.
   const token = String(req.get('x-edit-token') || '');
-  return (!!token && safeEqual(sha256(token), rec.editTokenHash)) || isAdmin(req);
+  return (!!token && safeEqual(sha256(token), rec.editTokenHash)) || isStaff(req);
+}
+/** Designers may only delete what is theirs. */
+function canDelete(req: Request, rec: LiveRecord): boolean {
+  const m = members.get(req);
+  return canEdit(req, rec) && (!m || m.role === 'admin' || rec.createdById === m.id || rec.manage.ownerId === m.id);
 }
 /** Token of a preview / booth staff / rep report link (header; ?k= is still accepted for older pages). */
 const accessToken = (req: Request) => String(req.get('x-access-token') || req.query.k || '');
@@ -494,14 +533,34 @@ api.use((req, res, next) => {
   next();
 });
 api.use(limit('api', 600, 60_000));
+api.use((req, _res, next) => {
+  const session = String(req.get('x-session') || '');
+  if (!session) return next();
+  team.fromSession(session).then(m => {
+    if (m) members.set(req, m);
+    next();
+  }, next);
+});
 
 api.get('/meta', async (_req, res) => {
-  res.json({ adminRequired: !!ADMIN_PASSWORD, videoProcessing: ffmpegAvailable, smsReady: (await getSettings()).provider !== 'none' });
+  res.json({ adminRequired: !!ADMIN_PASSWORD, team: (await team.list().catch(() => [])).some(m => m.active), videoProcessing: ffmpegAvailable, smsReady: (await getSettings()).provider !== 'none' });
 });
 
 api.post('/auth', (req, res) => {
   const admin = isAdmin(req);
-  res.json({ ok: canCreate(req), admin, device: admin ? newDeviceToken() : undefined });
+  res.json({ ok: canCreate(req), admin, staff: isStaff(req), name: byOf(req), memberId: actorOf(req)?.id ?? '', device: isStaff(req) ? newDeviceToken() : undefined });
+});
+
+/** Members sign in with their own name and password (counted like wrong admin passwords). */
+api.post('/auth/login', limit('login', 60, 900_000), express.json({ limit: '4kb' }), async (req, res) => {
+  const key = adminFailKey(req);
+  if (count(key, AUTH_FAIL_WINDOW) >= AUTH_FAIL_MAX) return res.status(429).json({ error: 'تلاش‌های ناموفق زیاد بود؛ ۱۵ دقیقه دیگر دوباره امتحان کنید.' });
+  const out = await team.login(String(req.body?.username || '').slice(0, 60), String(req.body?.password || '').slice(0, 200));
+  if (!out) {
+    hit(key, AUTH_FAIL_WINDOW);
+    return res.status(401).json({ error: 'نام کاربری یا رمز نادرست است.' });
+  }
+  res.json({ session: out.token, member: out.member, device: newDeviceToken() });
 });
 
 api.get('/slug/:slug', limit('slug', 120, 60_000), async (req, res) => {
@@ -527,6 +586,7 @@ api.get('/invitations/:slug', async (req, res) => {
     // Unknown or deactivated link codes fall back to the main invitation (link: null), never a 404.
     link: publicLink(rec.tracking, String(req.query.link || '').toLowerCase()),
     tracking: publicTracking(rec.tracking),
+    me: await guestApi.whoIs(rec, String(req.query.g || ''), String(req.query.r || req.get('x-access-token') || '')),
   });
 });
 
@@ -553,40 +613,6 @@ api.get('/invitations/:slug/vcard', async (req, res) => {
 
 // ----- attendance confirmations (RSVP)
 
-interface Rsvp {
-  id: string;
-  at: string;
-  name: string;
-  phone: string;
-  org: string;
-  /** YYYY-MM-DD or '' (not decided) */
-  day: string;
-  count: number;
-  /** Name from a personal link (?to=...), if any */
-  guest: string;
-  lang: Lang;
-  /** Attribution (multi-link tracking): link credited, its rep and channel, link actually used, UTM */
-  link?: string;
-  repId?: string;
-  repName?: string;
-  channel?: string;
-  via?: string;
-  referral?: boolean;
-  utm?: string;
-  /** Booth check-in */
-  ticket?: string;
-  checkedInAt?: string;
-  checkedInBy?: string;
-  visits?: number;
-  walkIn?: boolean;
-  /** Check-in operation that created this entry (walk-ins), for idempotent syncs */
-  opId?: string;
-  /** Latest check-in operations applied to this entry (same purpose) */
-  opIds?: string[];
-  /** Id the guest's browser gave this submission: a repeated request is recognised by it */
-  rid?: string;
-}
-
 const clean = (v: unknown, max: number) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, max) : '');
 const cleanUtm = (v: unknown) => clean(v, 80);
 /** Validate a stats key from the browser: "_" or an existing link code, optionally "+ref". */
@@ -608,7 +634,7 @@ async function readRsvps(id: string): Promise<Rsvp[]> {
 }
 
 /** An entry without its internal bookkeeping, as shown to the owner and the reps. */
-const rsvpView = ({ opId: _op, opIds: _ops, rid: _rid, ...r }: Rsvp) => r;
+const rsvpView = ({ opId: _op, opIds: _ops, rid: _rid, key: _key, ...r }: Rsvp) => r;
 
 /** Read-modify-write the RSVP list. `after` runs once the list is safely on disk, still under the lock. */
 function updateRsvps<T>(id: string, fn: (list: Rsvp[]) => T | Promise<T>, after?: () => Promise<void>): Promise<T> {
@@ -638,7 +664,10 @@ api.post('/invitations/:slug/rsvp', limit('rsvp-burst', 20, 60_000), limit('rsvp
   const attrCode = attrKey.replace(/\+ref$/, '');
   const link = t.links.find(l => l.code === attrCode);
   const repOf = link?.repId ? t.reps.find(r => r.id === link.repId) : undefined;
-  const name = clean(req.body?.name, 120);
+  const code = String(req.body?.g || '').toUpperCase();
+  const invited = GUEST_CODE_RE.test(code) ? await guestLists.byCode(rec.id, code) : undefined;
+  const coming = req.body?.attending !== false;
+  const name = clean(req.body?.name, 120) || (invited?.name ?? '');
   if (!name) return res.status(400).json({ error: 'نام وارد نشده است.', code: 'name' });
   const day = clean(req.body?.day, 20);
   const { startDate, endDate } = config.event;
@@ -647,32 +676,42 @@ api.post('/invitations/:slug/rsvp', limit('rsvp-burst', 20, 60_000), limit('rsvp
   }
   if (hit(`rsvp-inv:${rec.id}`, 3_600_000) > RSVP_PER_INVITATION_HOURLY) return res.status(429).json({ error: TOO_MANY });
 
-  const phone = config.rsvp.askPhone ? clean(req.body?.phone, 40) : '';
+  const phone = (config.rsvp.askPhone ? clean(req.body?.phone, 40) : '') || (invited?.phone ?? '');
   // (checked as a string first: a regex would accept a missing value as the text "undefined")
   const rid = typeof req.body?.rid === 'string' && /^[\w-]{8,64}$/.test(req.body.rid) ? req.body.rid : '';
   const people = Math.min(20, Math.max(1, Math.round(Number(req.body?.count) || 1)));
-  const { entry, isNew } = await updateRsvps(rec.id, list => {
-    // The same submission again (lost answer, double tap), or the same person for the same day.
-    const same = list.find(r => !r.walkIn && ((rid && r.rid === rid) || (phoneKey(phone).length > 6 && phoneKey(r.phone) === phoneKey(phone) && searchKey(r.name) === searchKey(name) && r.day === day)));
+  const { entry, isNew, before } = await updateRsvps(rec.id, list => {
+    // The same submission again (lost answer, double tap), the same personal link, or the same person for the same day.
+    const same = list.find(
+      r => !r.walkIn && ((rid && r.rid === rid) || (invited && r.guestId === invited.id) || (phoneKey(phone).length > 6 && phoneKey(r.phone) === phoneKey(phone) && searchKey(r.name) === searchKey(name) && r.day === day)),
+    );
     if (same) {
+      const before = { ...same };
+      same.key ??= newToken().slice(0, 24);
+      if (invited) same.guestId = invited.id;
       if (!same.checkedInAt) {
         same.count = people;
+        if (coming) delete same.status;
+        else same.status = 'no';
         // Corrected before sending again: the latest version of the same form counts.
-        if (rid && same.rid === rid) Object.assign(same, { name, phone, day, org: config.rsvp.askCompany ? clean(req.body?.org, 120) : '' });
+        if ((rid && same.rid === rid) || invited) Object.assign(same, { name, phone, day, org: config.rsvp.askCompany ? clean(req.body?.org, 120) : same.org });
       }
-      if (rec.checkin.enabled) same.ticket ||= newTicketCode(new Set(list.map(r => r.ticket ?? '')));
-      return { entry: { ...same }, isNew: false };
+      if (rec.checkin.enabled && coming) same.ticket ||= newTicketCode(new Set(list.map(r => r.ticket ?? '')));
+      return { entry: { ...same }, isNew: false, before };
     }
     const created: Rsvp = {
       id: crypto.randomBytes(5).toString('hex'),
+      key: newToken().slice(0, 24),
       at: new Date().toISOString(),
       name,
       phone,
-      org: config.rsvp.askCompany ? clean(req.body?.org, 120) : '',
+      org: (config.rsvp.askCompany ? clean(req.body?.org, 120) : '') || (invited?.org ?? ''),
       day,
       count: people,
       guest: clean(req.body?.guest, 120),
       lang: req.body?.lang === 'en' ? 'en' : 'fa',
+      ...(coming ? {} : { status: 'no' as const }),
+      ...(invited ? { guestId: invited.id } : {}),
       ...(t.settings.enabled
         ? {
             link: attrKey,
@@ -685,18 +724,28 @@ api.post('/invitations/:slug/rsvp', limit('rsvp-burst', 20, 60_000), limit('rsvp
           }
         : {}),
       ...(rid ? { rid } : {}),
-      ...(rec.checkin.enabled ? { ticket: newTicketCode(new Set(list.map(r => r.ticket ?? ''))) } : {}),
+      ...(rec.checkin.enabled && coming ? { ticket: newTicketCode(new Set(list.map(r => r.ticket ?? ''))) } : {}),
     };
     list.push(created);
-    return { entry: created, isNew: true };
+    return { entry: created, isNew: true, before: null };
   });
-  if (isNew) {
-    stats.bump(rec.id, 'rsvp', { link: attrKey, utm: entry.utm });
+  countAnswer(rec.id, before, entry);
+  if (attending(entry) && (!before || !attending(before))) {
     notifyRsvp(rec, config, entry, repOf, link).catch(console.error);
     if (entry.ticket) sendTicketSms(req, rec, config, entry, slug).catch(console.error);
   }
-  res.status(isNew ? 201 : 200).json({ ok: true, ticket: entry.ticket ?? '' });
+  res.status(isNew ? 201 : 200).json({ ok: true, ticket: attending(entry) ? (entry.ticket ?? '') : '', key: entry.key ?? '' });
 });
+
+/** Keep the counters in step with an answer that was given, changed or removed. */
+function countAnswer(recordId: string, before: Rsvp | null, after: Rsvp | null) {
+  for (const [r, by] of [[before, -1], [after, 1]] as const) {
+    if (!r || r.walkIn) continue;
+    if (before && after && attending(before) === attending(after)) continue;
+    const dims = { link: r.link, utm: r.utm, at: new Date(r.at), by };
+    stats.bump(recordId, attending(r) ? 'rsvp' : 'decline', dims);
+  }
+}
 
 // ----- visit statistics (see stats.ts)
 
@@ -705,7 +754,7 @@ setInterval(() => stats.flush(), 5_000).unref();
 for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => stats.flush().finally(() => process.exit(0)));
 
 /** What a guest's browser may report. Confirmations and check-ins are only counted by the server itself. */
-const PUBLIC_STAT_TYPES = new Set(['view', 'unique', 'linkUnique', 'enter', 'details', 'gcal', 'ics', 'map', 'boothMap', 'share', 'contact', 'vcard', 'personal', 'en']);
+const PUBLIC_STAT_TYPES = new Set(['view', 'unique', 'linkUnique', 'enter', 'details', 'gcal', 'ics', 'map', 'boothMap', 'share', 'contact', 'vcard', 'personal', 'en', 'catalog']);
 
 api.post('/invitations/:slug/event', limit('event', 240, 60_000), express.json({ limit: '1kb' }), express.text({ limit: '1kb' }), async (req, res) => {
   const body = typeof req.body === 'string' ? (() => { try { return JSON.parse(req.body); } catch { return {}; } })() : req.body;
@@ -714,6 +763,7 @@ api.post('/invitations/:slug/event', limit('event', 240, 60_000), express.json({
   const rec = await publishedRecord(req.params.slug.toLowerCase());
   if (rec) {
     const t = rec.tracking;
+    if (type === 'view' && GUEST_CODE_RE.test(String(body?.g))) await guestLists.opened(rec.id, String(body.g));
     stats.bump(rec.id, type, { link: linkKey(t, body?.link), utm: t.settings.enabled && t.settings.utm ? cleanUtm(body?.utm) : '' });
   }
   res.status(204).end();
@@ -724,22 +774,16 @@ api.get('/preview/:id', limit('preview', 120, 60_000), async (req, res) => {
   const rec = await readLive(req.params.id);
   if (!rec || !safeEqual(accessToken(req), rec.previewToken)) return res.status(404).json({ error: 'پیش‌نمایش پیدا نشد' });
   res.set('Cache-Control', 'no-store');
-  res.json({ config: rec.draft, published: !!rec.published, updatedAt: rec.updatedAt, revision: rec.revision });
-});
-
-/** The client comments on / approves the version they are looking at. */
-api.post('/preview/:id/feedback', limit('feedback', 20, 3_600_000), express.json({ limit: '16kb' }), async (req, res) => {
-  const out = await withSlugLock(async () => {
-    const rec = await readRecord(req.params.id);
-    if (!rec || !safeEqual(accessToken(req), rec.previewToken)) return 404;
-    const message = clean(req.body?.message, 2000);
-    const approved = req.body?.approved === true;
-    if (!message && !approved) return 400;
-    const fb: Feedback = { id: crypto.randomBytes(5).toString('hex'), at: new Date().toISOString(), name: clean(req.body?.name, 120), message, approved, revision: Number(req.body?.revision) || rec.revision, resolved: false };
-    await writeRecord({ ...rec, feedback: [fb, ...rec.feedback].slice(0, 200) });
-    return 201;
+  res.json({
+    config: rec.draft,
+    published: !!rec.published,
+    updatedAt: rec.updatedAt,
+    revision: rec.revision,
+    approved: isApproved(rec),
+    feedback: rec.feedback.map(publicFeedback),
+    changes: rec.clientSeen ? changesBetween(rec.clientSeen.draft, rec.draft) : [],
+    changesSince: rec.clientSeen?.at ?? '',
   });
-  res.status(out).json(out === 201 ? { ok: true } : { error: out === 404 ? 'پیش‌نمایش پیدا نشد' : 'متن نظر خالی است' });
 });
 
 // ----- records (admin / owner)
@@ -760,9 +804,27 @@ type RecordSummary = {
   rsvps: number;
   openFeedback: number;
   approved: boolean;
+  stage: string;
+  ownerId: string;
+  due: string;
+  createdById: string;
+  updatedBy: string;
+  createdAt: string;
+  startDate: string;
+  /** The client sent information nobody has looked at yet */
+  newBrief: boolean;
   /** Data that can't be read right now (damaged file): shown to the admin instead of failing the whole list */
   damaged?: 'invitation' | 'rsvps';
 };
+
+const draftHash = (c: InvitationConfig) => sha256(JSON.stringify(c)).slice(0, 24);
+/** The client approved exactly this version, and raised nothing new since. */
+function isApproved(r: LiveRecord): boolean {
+  const i = r.feedback.findIndex(f => f.approved);
+  if (i < 0 || r.feedback.slice(0, i).some(f => !f.resolved)) return false;
+  return r.feedback[i].revision === r.revision || r.feedback[i].hash === draftHash(r.draft);
+}
+const publicFeedback = ({ hash: _h, ...f }: FeedbackRecord) => f;
 
 async function summarize(r: LiveRecord): Promise<RecordSummary> {
   const totals = statTotals((await stats.read(r.id)).days);
@@ -783,10 +845,18 @@ async function summarize(r: LiveRecord): Promise<RecordSummary> {
     ended: eventEnded(r.draft),
     revision: r.revision,
     views: totals.view ?? 0,
-    rsvps: rsvps?.length ?? 0,
+    rsvps: rsvps?.filter(attending).length ?? 0,
     ...(rsvps ? {} : { damaged: 'rsvps' as const }),
     openFeedback: r.feedback.filter(f => !f.resolved).length,
-    approved: r.feedback.some(f => f.approved && f.revision === r.revision),
+    approved: isApproved(r),
+    stage: r.manage.stage,
+    ownerId: r.manage.ownerId,
+    due: r.manage.due,
+    createdById: r.createdById,
+    updatedBy: r.updatedBy,
+    createdAt: r.createdAt,
+    startDate: r.draft.event.startDate,
+    newBrief: !!r.brief.at && !r.brief.seen,
   };
 }
 
@@ -796,11 +866,17 @@ const recordView = async (r: LiveRecord) => ({
   previewToken: r.previewToken,
   publishedAt: r.publishedAt,
   publishedSlug: r.published?.slug ?? '',
-  feedback: r.feedback,
+  feedback: r.feedback.map(publicFeedback),
+  clientToken: r.clientToken,
+  trackingOn: r.tracking.settings.enabled,
+  approved: isApproved(r),
+  manage: r.manage,
+  brief: r.brief,
+  activity: r.activity,
 });
 
 api.get('/records', async (req, res) => {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'دسترسی مدیر لازم است' });
+  if (!isStaff(req)) return res.status(403).json({ error: 'دسترسی مدیر لازم است' });
   await syncIndex();
   const list = await mapLimit([...recordIndex.keys()], 8, async (id): Promise<RecordSummary | null> => {
     try {
@@ -808,7 +884,7 @@ api.get('/records', async (req, res) => {
       return rec && (await summarize(rec));
     } catch (e) {
       if (!(e instanceof DamagedFileError)) throw e;
-      return { id, slug: recordIndex.get(id)?.slugs[0] ?? '', company: '', event: '', status: 'draft', updatedAt: '', endDate: '', ended: false, revision: 0, views: 0, rsvps: 0, openFeedback: 0, approved: false, damaged: 'invitation' };
+      return { id, slug: recordIndex.get(id)?.slugs[0] ?? '', company: '', event: '', status: 'draft', updatedAt: '', endDate: '', ended: false, revision: 0, views: 0, rsvps: 0, openFeedback: 0, approved: false, stage: 'design', ownerId: '', due: '', createdById: '', updatedBy: '', createdAt: '', startDate: '', newBrief: false, damaged: 'invitation' };
     }
   });
   res.json(list.filter((r): r is RecordSummary => !!r).sort((a, b) => Number(b.damaged === 'invitation') - Number(a.damaged === 'invitation') || b.updatedAt.localeCompare(a.updatedAt)));
@@ -837,10 +913,11 @@ function applyDraft(req: Request, rec: LiveRecord | null, input: unknown): { dra
 api.post('/records', limit('create', 60, 3_600_000), json, async (req, res) => {
   if (!canCreate(req)) return res.status(401).json({ error: 'رمز مدیر نادرست است' });
   const editToken = newToken();
-  const now = new Date().toISOString();
   const result = await withSlugLock(async () => {
     const { draft, slugConflict } = applyDraft(req, null, req.body?.config);
-    const rec: InvitationRecord = { id: newId(), draft, published: null, publishedAt: null, editTokenHash: sha256(editToken), previewToken: newToken(), createdAt: now, updatedAt: now, revision: 1, history: [], feedback: [], tracking: emptyTracking(), notify: { ...DEFAULT_NOTIFY }, checkin: sanitizeCheckin({}, newToken), liveRev: { ...NO_LIVE_REV } };
+    const rec = newRecord(draft, editToken, actorOf(req));
+    rec.manage.requireApproval = (await getStudio()).requireApproval;
+    if (req.body?.stage === 'brief') rec.manage.stage = 'brief';
     await writeRecord(rec);
     return { rec, slugConflict };
   });
@@ -870,7 +947,7 @@ api.put('/records/:id', json, async (req, res) => {
     if (conflict) return conflict;
     const { draft, slugConflict } = applyDraft(req, rec, req.body?.config);
     if (sameJson(draft, rec.draft)) return { status: 200, body: { ...(await recordView(rec)), slugConflict } };
-    const next = { ...rec, draft, history: withHistory(rec, 'auto'), revision: rec.revision + 1, updatedAt: new Date().toISOString() };
+    const next = { ...rec, draft, history: withHistory(rec, 'auto'), revision: rec.revision + 1, updatedAt: new Date().toISOString(), ...withActivity(rec, byOf(req), EDITED) };
     await writeRecord(next);
     return { status: 200, body: { ...(await recordView(next)), slugConflict } };
   });
@@ -897,8 +974,14 @@ api.post('/records/:id/publish', json, async (req, res) => {
       if (changed) await writeRecord(saved);
       return { status: 400, body: { error: 'اطلاعات دعوتنامه کامل نیست.', issues } };
     }
+    const unapproved = saved.manage.requireApproval && !isApproved(saved);
+    if (unapproved && !(req.body?.skipApproval === true && isAdmin(req))) {
+      if (changed) await writeRecord(saved);
+      return { status: 403, body: { error: 'کارفرما هنوز این نسخه را تأیید نکرده است.', code: 'approval', record: await recordView(saved) } };
+    }
     const now = new Date().toISOString();
-    const next: InvitationRecord = { ...saved, published: draft, publishedAt: now, updatedAt: now, history: withHistory({ ...saved, draft }, 'publish', true) };
+    const log = withActivity(rec, byOf(req), unapproved ? 'انتشار بدون تأیید کارفرما' : rec.published ? 'انتشار تغییرات' : 'انتشار');
+    const next: InvitationRecord = { ...saved, ...log, published: draft, publishedAt: now, updatedAt: now, history: withHistory({ ...saved, draft }, 'publish', true) };
     await writeRecord(next);
     return { status: 200, body: await recordView(next) };
   });
@@ -912,7 +995,7 @@ api.post('/records/:id/unpublish', async (req, res) => {
     const rec = await readRecord(req.params.id);
     if (!rec) return { status: 404, body: { error: 'دعوتنامه پیدا نشد' } };
     if (!canEdit(req, rec)) return { status: 401, body: { error: 'اجازه این کار را ندارید' } };
-    const next = { ...rec, draft: { ...rec.draft, slug: rec.published?.slug || rec.draft.slug }, published: null, publishedAt: null, revision: rec.revision + 1, updatedAt: new Date().toISOString() };
+    const next = { ...rec, draft: { ...rec.draft, slug: rec.published?.slug || rec.draft.slug }, published: null, publishedAt: null, updatedAt: new Date().toISOString(), ...withActivity(rec, byOf(req), 'لغو انتشار'), revision: rec.revision + 1 };
     await writeRecord(next);
     return { status: 200, body: await recordView(next) };
   });
@@ -939,6 +1022,8 @@ const dataFilesOf = (id: string): [name: string, file: string][] => [
   ['stats.json', stats.fileOf(id)],
   ['notify.json', smsQueue.fileOf(id)],
   ['checkin-ops.json', opsFile(id)],
+  ['guests.json', guestLists.fileOf(id)],
+  ['survey.json', path.join(SURVEY_DIR, `${id}.json`)],
 ];
 const TRASH_KEY_RE = /^([a-z0-9][a-z0-9-]*[a-z0-9])\.(\d{10,16})$/;
 
@@ -963,6 +1048,7 @@ api.delete('/records/:id', async (req, res) => {
     }
     if (!rec && !(ID_RE.test(id) && (await recordExists(id)))) return { status: 404, body: { error: 'دعوتنامه پیدا نشد' } };
     if (rec && !canEdit(req, rec)) return { status: 401, body: { error: 'اجازه حذف این دعوتنامه را ندارید' } };
+    if (rec && !canDelete(req, rec)) return { status: 403, body: { error: 'فقط مدیر یا مسئول این دعوتنامه می‌تواند آن را حذف کند.' } };
     await stats.flush();
     // Guests may be confirming at this very moment: wait for them before moving the list.
     await withLock(`rsvp-${id}`, async () => {
@@ -1089,7 +1175,7 @@ api.get('/records/:id/history', async (req, res) => {
   if (!(await editable(req, res))) return;
   const rec = await readRecord(req.params.id);
   res.set('Cache-Control', 'no-store').json(
-    (rec?.history ?? []).map(h => ({
+    (rec?.history ?? []).map((h, i, list) => ({
       id: snapshotId(h),
       at: h.at,
       kind: h.kind,
@@ -1097,6 +1183,9 @@ api.get('/records/:id/history', async (req, res) => {
       company: h.draft.company.name,
       event: h.draft.event.title,
       draft: h.draft,
+      by: h.by ?? '',
+      // What changed from this version to the next newer one
+      changes: changesBetween(h.draft, list[i - 1]?.draft ?? rec!.draft).map(c => c.label),
     })),
   );
 });
@@ -1124,7 +1213,7 @@ api.post('/records/:id/restore', json, async (req, res) => {
     const source = req.body?.source === 'published' ? rec.published : rec.history.find(h => snapshotId(h) === req.body?.id)?.draft;
     if (!source) return { status: 404, body: { error: 'این نسخه پیدا نشد' } };
     const { draft } = applyDraft(req, rec, source);
-    const next = { ...rec, draft, history: withHistory(rec, 'before-restore', true), revision: rec.revision + 1, updatedAt: new Date().toISOString() };
+    const next = { ...rec, draft, history: withHistory(rec, 'before-restore', true), revision: rec.revision + 1, updatedAt: new Date().toISOString(), ...withActivity(rec, byOf(req), 'بازگردانی نسخه قبلی') };
     await writeRecord(next);
     return { status: 200, body: await recordView(next) };
   });
@@ -1139,7 +1228,6 @@ api.post('/records/:id/duplicate', limit('create', 60, 3_600_000), json, async (
   if (!rec) return;
   const mode = req.body?.mode === 'newOrganizer' ? 'newOrganizer' : 'newEvent';
   const editToken = newToken();
-  const now = new Date().toISOString();
   const draft = sanitizeInvitation(copyInvitation(rec.draft, mode));
   if (!canEditFooter(req)) draft.footer = { ...DEFAULT_FOOTER };
   // Same organiser → keep its sales reps, links and tracking options (new report tokens).
@@ -1147,23 +1235,12 @@ api.post('/records/:id/duplicate', limit('create', 60, 3_600_000), json, async (
   const notify = mode === 'newEvent' ? rec.notify : { ...DEFAULT_NOTIFY };
   // Check-in options carry over for the same organiser, but always with a new staff link.
   const checkin = sanitizeCheckin(mode === 'newEvent' ? { ...rec.checkin, staffToken: '' } : {}, newToken);
-  const copy: InvitationRecord = { id: newId(), draft, published: null, publishedAt: null, editTokenHash: sha256(editToken), previewToken: newToken(), createdAt: now, updatedAt: now, revision: 1, history: [], feedback: [], tracking, notify, checkin, liveRev: { ...NO_LIVE_REV } };
+  const outreach = structuredClone(mode === 'newEvent' ? rec.outreach : DEFAULT_OUTREACH);
+  outreach.reminder.enabled = outreach.thanks.enabled = false; // never text a new event's guests unasked
+  const copy = newRecord(draft, editToken, actorOf(req), { tracking, notify, checkin, outreach });
+  copy.manage.requireApproval = rec.manage.requireApproval;
   await withSlugLock(() => writeRecord(copy));
   res.status(201).json({ ...(await recordView(copy)), editToken });
-});
-
-// ----- client feedback
-
-api.post('/records/:id/feedback/:fid', json, async (req, res) => {
-  const out = await withSlugLock(async () => {
-    const rec = await readRecord(req.params.id);
-    if (!rec) return 404;
-    if (!canEdit(req, rec)) return 401;
-    const feedback = rec.feedback.map(f => (f.id === req.params.fid ? { ...f, resolved: req.body?.resolved !== false } : f));
-    await writeRecord({ ...rec, feedback });
-    return 200;
-  });
-  res.status(out).json({ ok: out === 200 });
 });
 
 // ----- RSVP & stats for the owner
@@ -1183,7 +1260,7 @@ api.delete('/records/:id/rsvps/:rid', async (req, res) => {
   });
   if (removed) {
     // Keep the counters in step with the list.
-    if (!removed.walkIn) stats.bump(rec.id, 'rsvp', { link: removed.link, utm: removed.utm, at: new Date(removed.at), by: -1 });
+    countAnswer(rec.id, removed, null);
     if (removed.checkedInAt) countArrival(rec.id, removed, new Date(removed.checkedInAt), -1);
   }
   res.json({ ok: true });
@@ -1198,11 +1275,23 @@ api.get('/records/:id/stats', async (req, res) => {
 
 // ----- system settings (SMS panel) – admin only, stored on the server, never hard-coded
 
-let settingsCache: { sig: string; sms: SmsSettings } | null = null;
+/** How the studio itself is told about its clients' messages. */
+interface StudioSettings {
+  /** Text the member responsible, and these numbers, when a client comments, approves or sends information */
+  notifySms: boolean;
+  numbers: string;
+  /** Default for new invitations */
+  requireApproval: boolean;
+}
+const sanitizeStudio = (i: any): StudioSettings => ({ notifySms: i?.notifySms !== false, numbers: typeof i?.numbers === 'string' ? i.numbers.slice(0, 500) : '', requireApproval: i?.requireApproval === true });
+
+let settingsCache: { sig: string; sms: SmsSettings; studio: StudioSettings } | null = null;
+const getSettings = async () => (await loadSettings()).sms;
+const getStudio = async () => (await loadSettings()).studio;
 /** Current settings (re-read when the file changed: another process may have saved them). */
-async function getSettings(): Promise<SmsSettings> {
+async function loadSettings(): Promise<NonNullable<typeof settingsCache>> {
   const sig = await fileSig(SETTINGS_FILE);
-  if (settingsCache?.sig === sig) return settingsCache.sms;
+  if (settingsCache?.sig === sig) return settingsCache;
   let raw: any;
   try {
     raw = await readJson(SETTINGS_FILE);
@@ -1211,10 +1300,9 @@ async function getSettings(): Promise<SmsSettings> {
     if (!(e instanceof DamagedFileError)) throw e;
   }
   const sms = raw?.sms ? sanitizeSmsSettings(raw.sms, { ...DEFAULT_SMS_SETTINGS, ...raw.sms, custom: { ...DEFAULT_SMS_SETTINGS.custom, ...raw.sms.custom } }) : { ...DEFAULT_SMS_SETTINGS };
-  settingsCache = { sig, sms };
-  return sms;
+  return (settingsCache = { sig, sms, studio: sanitizeStudio(raw?.studio) });
 }
-const settingsView = async (sms: SmsSettings) => ({ sms: maskSmsSettings(sms), sentToday: await smsQueue.sentToday(), damaged: damagedFiles.has(SETTINGS_FILE) });
+const settingsView = async (sms: SmsSettings) => ({ sms: maskSmsSettings(sms), studio: await getStudio(), sentToday: await smsQueue.sentToday(), damaged: damagedFiles.has(SETTINGS_FILE) });
 /** Settings hold credentials: admin only (or local development without an admin password). */
 const canManageSettings = (req: Request) => (ADMIN_PASSWORD ? isAdmin(req) : !isProd);
 
@@ -1259,8 +1347,9 @@ api.get('/health', async (req, res) => {
 api.put('/settings', express.json({ limit: '64kb' }), async (req, res) => {
   if (!canManageSettings(req)) return res.status(403).json({ error: 'دسترسی مدیر لازم است' });
   const sms = await withLock('settings', async () => {
-    const next = sanitizeSmsSettings(req.body?.sms, await getSettings());
-    await writeJson(SETTINGS_FILE, { sms: next }, { mode: 0o600 });
+    const now = await loadSettings();
+    const next = req.body?.sms ? sanitizeSmsSettings(req.body.sms, now.sms) : now.sms;
+    await writeJson(SETTINGS_FILE, { sms: next, studio: req.body?.studio ? sanitizeStudio(req.body.studio) : now.studio }, { mode: 0o600 });
     return next;
   });
   res.json(await settingsView(sms));
@@ -1276,7 +1365,7 @@ api.post('/settings/test-sms', limit('smstest', 20, 3_600_000), express.json({ l
 
 // ----- SMS notifications for attendance confirmations
 
-const smsQueue = createSmsQueue({ dir: NOTIFY_DIR, dayFile: path.join(DATA_DIR, 'sms-day.json'), withLock, exists: recordExists, settings: getSettings });
+const smsQueue = createSmsQueue({ dir: NOTIFY_DIR, dayFile: path.join(DATA_DIR, 'sms-day.json'), withLock, exists: recordExists, settings: getSettings, onBulkResult: (id, logId, ok, detail) => guestApi.onSmsResult(id, logId, ok, detail) });
 
 async function notifyRsvp(rec: LiveRecord, config: InvitationConfig, entry: Rsvp, rep?: Tracking['reps'][number], link?: Tracking['links'][number]) {
   const n = rec.notify;
@@ -1362,7 +1451,7 @@ const smsInfo = async () => {
  * Save one of the live settings (links, notifications, check-in). They are changed from several
  * pages, so a save based on an outdated copy is refused unless the user chose to overwrite.
  */
-async function saveLive<K extends 'tracking' | 'notify' | 'checkin'>(
+async function saveLive<K extends 'tracking' | 'notify' | 'checkin' | 'outreach'>(
   req: Request,
   res: Response,
   key: K,
@@ -1422,6 +1511,7 @@ api.get('/invitations/:slug/ticket/:code', limit('ticket', 120, 60_000), async (
     day: r.day,
     count: r.count,
     checkedInAt: r.checkedInAt ?? '',
+    cancelled: !attending(r),
     company: c.company.name,
     event: c.event.title,
     location: c.hidden.location ? '' : c.event.location,
@@ -1457,6 +1547,7 @@ const toGuest = (r: Rsvp): CheckinGuest => ({
   checkedInAt: r.checkedInAt ?? '',
   checkedInBy: r.checkedInBy ?? '',
   visits: r.visits ?? 0,
+  declined: !attending(r),
 });
 
 api.get('/checkin/:id', limit('checkin', 600, 60_000), async (req, res) => {
@@ -1591,6 +1682,13 @@ async function processOps(rec: LiveRecord, ops: CheckinOp[]): Promise<OpResult[]
         continue;
       }
       const first = !g.checkedInAt;
+      if (!attending(g)) {
+        // Had cancelled, but came after all.
+        const before = { ...g };
+        delete g.status;
+        const now = { ...g };
+        sideEffects.push(() => countAnswer(rec.id, before, now));
+      }
       if (first) {
         g.checkedInAt = when.toISOString();
         g.checkedInBy = staff;
@@ -1699,7 +1797,7 @@ api.get('/rep-report/:id', limit('report', 120, 60_000), async (req, res) => {
       }
     }
   }
-  const rsvps = (await readRsvps(rec.id)).filter(r => r.repId === rep.id).map(rsvpView);
+  const rsvps = (await readRsvps(rec.id)).filter(r => r.repId === rep.id && attending(r)).map(rsvpView);
   const c = rec.published ?? rec.draft;
   res.set('Cache-Control', 'no-store').json({
     company: c.company.name,
@@ -1714,13 +1812,76 @@ api.get('/rep-report/:id', limit('report', 120, 60_000), async (req, res) => {
   });
 });
 
+// ----- project work with the client, guest lists and messages (own files)
+
+const guestLists = createGuestLists({ dir: GUESTS_DIR, withLock, exists: recordExists });
+
+/** What the route files share with this one. */
+const context = {
+  api,
+  limit,
+  hit,
+  json,
+  withLock,
+  withSlugLock,
+  readLive,
+  readRecord,
+  writeRecord,
+  recordView,
+  recordIds: async () => {
+    await syncIndex();
+    return [...recordIndex.keys()];
+  },
+  editable,
+  canEdit,
+  canCreate,
+  isAdmin,
+  isStaff,
+  isApproved,
+  draftHash,
+  publicFeedback,
+  actorOf,
+  memberIdOf: (req: Request) => members.get(req)?.id ?? '',
+  byOf,
+  accessToken,
+  safeEqual,
+  newToken,
+  clean,
+  withActivity,
+  team,
+  getSettings,
+  getStudio,
+  smsQueue,
+  stats,
+  publishedRecord,
+  readRsvps,
+  updateRsvps,
+  rsvpView,
+  countAnswer,
+  newTicketCode,
+  saveLive,
+  guestLists,
+  surveyFile: (id: string) => path.join(SURVEY_DIR, `${id}.json`),
+  templatesFile: TEMPLATES_FILE,
+  /** Address of the site for links in messages; '' if it isn't configured (never taken from a visitor's request) */
+  baseUrl: (req?: Request) => PUBLIC_URL || (!isProd && req ? publicBase(req) : ''),
+};
+export type Context = typeof context;
+const guestApi = guestRoutes(context);
+projectRoutes(context);
+
 // ---------------------------------------------------------------- uploads
 
 /** Uploads are allowed for creators, or for the owner of an existing invitation (x-edit-id + x-edit-token). */
 async function canUpload(req: Request) {
   if (canCreate(req)) return true;
   const rec = await readLive(String(req.get('x-edit-id') || ''));
-  return !!rec && canEdit(req, rec);
+  if (!rec) return false;
+  if (canEdit(req, rec)) return true;
+  // The client may send pictures and documents (information form, comments), a limited number a day.
+  const token = accessToken(req);
+  const client = safeEqual(token, rec.clientToken) || safeEqual(token, rec.previewToken);
+  return client && (req.query.kind === 'image' || req.query.kind === 'doc') && hit(`client-upload:${rec.id}`, 86_400_000) <= 60;
 }
 
 function run(cmd: string, args: string[], timeoutMs: number) {
@@ -1837,7 +1998,7 @@ const relPath = (req: Request) => req.path.replace(/^\/+|\/+$/g, '');
 async function renderPage(html: string, req: Request): Promise<{ status: number; html: string }> {
   const rel = relPath(req);
   if (!rel || rel === 'builder' || rel.startsWith('builder/')) return { status: 200, html };
-  if (/^(?:preview|checkin|rep)\/|^settings$/.test(rel)) return { status: 200, html: html.replace('<head>', '<head>\n    <meta name="robots" content="noindex">') };
+  if (/^(?:preview|checkin|rep|client|report)\/|^(?:settings|team)$/.test(rel)) return { status: 200, html: html.replace('<head>', '<head>\n    <meta name="robots" content="noindex">') };
   const parts = rel.split('/');
   // <slug>/<link code>: tracked link of a published invitation
   const isTicket = parts.length === 3 && parts[1] === 't' && TICKET_RE.test(parts[2].toUpperCase());
@@ -1913,7 +2074,7 @@ async function loadDeviceSecret() {
 const housekeeping = async () => {
   await purgeOldTrash();
   await collectGarbage();
-  for (const dir of [DATA_DIR, INVITES_DIR, RSVP_DIR, STATS_DIR, NOTIFY_DIR, OPS_DIR, LOCKS_DIR]) await cleanTmp(dir);
+  for (const dir of [DATA_DIR, INVITES_DIR, RSVP_DIR, STATS_DIR, NOTIFY_DIR, OPS_DIR, LOCKS_DIR, GUESTS_DIR, SURVEY_DIR]) await cleanTmp(dir);
 };
 
 async function start() {
@@ -1922,6 +2083,7 @@ async function start() {
   await housekeeping().catch(e => console.error('[cleanup]', e));
   setInterval(() => housekeeping().catch(e => console.error('[cleanup]', e)), 6 * 3_600_000).unref();
   smsQueue.start().catch(e => console.error('[sms]', e));
+  guestApi.start();
 
   app.use((_req, res, next) => {
     res.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin' });
@@ -1954,9 +2116,11 @@ async function start() {
     express.static(UPLOADS_DIR, {
       immutable: true,
       maxAge: '365d',
-      setHeaders(res) {
+      setHeaders(res, file) {
         res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
         res.setHeader('X-Content-Type-Options', 'nosniff');
+        // (browsers can't show a PDF inside a sandboxed page)
+        if (UPLOAD_RULES.doc.exts.includes(extOf(file))) res.setHeader('Content-Disposition', 'attachment');
       },
     }),
   );

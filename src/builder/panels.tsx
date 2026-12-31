@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useState } from 'react';
-import { CircleCheck, Copy, Download, History, Loader2, MessageSquare, RotateCcw, Trash2, TriangleAlert, Users, X, Building2, CalendarRange } from 'lucide-react';
+import { Copy, Download, History, Loader2, RotateCcw, Trash2, TriangleAlert, Users, X, Building2, CalendarRange } from 'lucide-react';
 import { useCopy, useDialog } from '../lib/browser';
 import { api, type Feedback, type HistoryEntry, type RecordView, type Rsvp } from '../lib/api';
 import type { CopyMode } from '../shared/invitation';
 import { phoneKey, searchKey } from '../shared/text';
 import { channelLabel } from '../shared/tracking';
+import { PARTS } from '../shared/parts';
+import { Conversation } from '../lib/Conversation';
 import { Section } from './ui';
 
 const fa = (n: number) => n.toLocaleString('fa-IR');
-const when = (iso: string) => new Date(iso).toLocaleString('fa-IR', { dateStyle: 'medium', timeStyle: 'short' });
+export const when = (iso: string) => new Date(iso).toLocaleString('fa-IR', { dateStyle: 'medium', timeStyle: 'short' });
 
-function downloadFile(filename: string, text: string, type = 'text/csv;charset=utf-8') {
+export function downloadFile(filename: string, text: string, type = 'text/csv;charset=utf-8') {
   const url = URL.createObjectURL(new Blob(['﻿' + text], { type }));
   const a = document.createElement('a');
   a.href = url;
@@ -29,7 +31,7 @@ const csvCell = (v: string | number) => {
 export const toCsv = (rows: (string | number)[][]) => rows.map(r => r.map(csvCell).join(',')).join('\r\n');
 
 /** Without onClose the dialog can only be left by choosing one of its options. */
-function Modal({ title, onClose, children, wide }: { title: string; onClose?: () => void; children: React.ReactNode; wide?: boolean }) {
+export function Modal({ title, onClose, children, wide }: { title: string; onClose?: () => void; children: React.ReactNode; wide?: boolean }) {
   const dialog = useDialog<HTMLDivElement>(onClose);
   return (
     <div className="fixed inset-0 z-[400] bg-black/40 backdrop-blur-sm flex items-end sm:items-center justify-center p-3" onClick={onClose}>
@@ -135,8 +137,10 @@ export function HistoryModal({ id, hasPublished, onClose, onRestored, beforeRest
             <div className="flex-1 min-w-0">
               <p className="text-sm font-bold">{when(h.at)}</p>
               <p className="text-xs text-slate-500 truncate">
-                {KIND_LABEL[h.kind]}، {[h.company, h.event].filter(Boolean).join(' — ') || 'بدون نام'}
+                {KIND_LABEL[h.kind]}
+                {h.by && ` — ${h.by}`}، {[h.company, h.event].filter(Boolean).join(' — ') || 'بدون نام'}
               </p>
+              {h.changes.length > 0 && <p className="text-xs text-slate-600 leading-relaxed">بعد از این نسخه عوض شد: {h.changes.slice(0, 6).join('، ')}{h.changes.length > 6 && ` و ${fa(h.changes.length - 6)} مورد دیگر`}</p>}
             </div>
             <button disabled={busy} onClick={() => restore({ id: h.id }, when(h.at))} className="shrink-0 rounded-xl border border-slate-300 text-xs font-bold px-3 py-2 hover:bg-slate-50">
               بازگردانی
@@ -197,63 +201,32 @@ export function DuplicateModal({ onClose, onCopy }: { onClose: () => void; onCop
 
 // ------------------------------------------------------------------ client feedback
 
-export function FeedbackSection({ id, feedback, revision, onChange }: { id: string; feedback: Feedback[]; revision: number; onChange: (f: Feedback[]) => void }) {
+export function FeedbackSection({ id, feedback, revision, onChange, goStep }: { id: string; feedback: Feedback[]; revision: number; onChange: (f: Feedback[]) => void; goStep: (step: number) => void }) {
   const [error, setError] = useState('');
-  if (!feedback.length) {
-    return (
-      <Section title="نظرات کارفرما" description="وقتی کارفرما روی لینک پیش‌نمایش نظر بدهد یا نسخه‌ای را تأیید کند، اینجا نمایش داده می‌شود.">
-        <p className="text-sm text-slate-400">هنوز نظری ثبت نشده است.</p>
-      </Section>
-    );
-  }
   const toggle = async (f: Feedback) => {
     setError('');
     try {
-      await api.resolveFeedback(id, f.id, !f.resolved);
+      onChange((await api.resolveFeedback(id, f.id, !f.resolved)).feedback);
     } catch (e) {
-      return setError(`تغییر ثبت نشد: ${(e as Error).message}`);
+      setError(`تغییر ثبت نشد: ${(e as Error).message}`);
     }
-    onChange(feedback.map(x => (x.id === f.id ? { ...x, resolved: !f.resolved } : x)));
   };
   return (
-    <Section title="نظرات کارفرما">
+    <Section title="نظرات کارفرما" description={feedback.length ? undefined : 'وقتی کارفرما نظر بدهد یا نسخه‌ای را تأیید کند، اینجا نمایش داده می‌شود و اگر پنل پیامک تنظیم باشد به مسئول کار پیامک می‌رود.'}>
       {error && (
         <p role="alert" className="text-sm text-rose-600">
           {error}
         </p>
       )}
-      <ul className="space-y-2">
-        {feedback.map(f => (
-          <li key={f.id} className={`rounded-2xl border p-3 space-y-1.5 ${f.resolved ? 'border-slate-200 opacity-60' : f.approved ? 'border-emerald-300 bg-emerald-50' : 'border-amber-200 bg-amber-50'}`}>
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              {f.approved ? (
-                <span className="inline-flex items-center gap-1 font-black text-emerald-700">
-                  <CircleCheck className="w-4 h-4" /> تأیید نهایی
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 font-black text-amber-800">
-                  <MessageSquare className="w-4 h-4" /> نظر
-                </span>
-              )}
-              <span className="font-bold text-slate-700">{f.name || 'بدون نام'}</span>
-              <span className="text-slate-500">{when(f.at)}</span>
-              {f.revision !== revision && <span className="rounded-full bg-slate-200 text-slate-600 px-2 py-0.5 font-bold">برای نسخه قبلی</span>}
-              <span className="flex-1" />
-              <button onClick={() => toggle(f)} className="font-bold text-(color:--ad-ink) hover:underline">
-                {f.resolved ? 'بازکردن دوباره' : 'انجام شد'}
-              </button>
-            </div>
-            {f.message && <p className="text-sm text-slate-800 whitespace-pre-line leading-relaxed">{f.message}</p>}
-          </li>
-        ))}
-      </ul>
+      {!feedback.length && <p className="text-sm text-slate-400">هنوز نظری ثبت نشده است.</p>}
+      <Conversation side="studio" feedback={feedback} revision={revision} onResolve={toggle} onReply={async (f, message) => onChange((await api.replyFeedback(id, f.id, message)).feedback)} onPart={part => goStep(PARTS[part].step)} />
     </Section>
   );
 }
 
 // ------------------------------------------------------------------ RSVP list
 
-const dayFa = (d: string) => (d ? new Date(`${d}T12:00:00Z`).toLocaleDateString('fa-IR', { weekday: 'long', day: 'numeric', month: 'long' }) : 'مشخص نشده');
+export const dayFa = (d: string) => (d ? new Date(`${d}T12:00:00Z`).toLocaleDateString('fa-IR', { weekday: 'long', day: 'numeric', month: 'long' }) : 'مشخص نشده');
 
 /** Entries that look like the same person twice: same phone number, or same name and organisation (without phones). */
 function probableDuplicates(list: Rsvp[]): Set<string> {
@@ -268,7 +241,9 @@ function probableDuplicates(list: Rsvp[]): Set<string> {
 
 /** Table of attendance confirmations (with rep/channel when multi-link tracking is used). */
 export function RsvpTable({ list, slug, onDelete }: { list: Rsvp[]; slug: string; onDelete?: (r: Rsvp) => void }) {
-  const total = list.reduce((s, r) => s + r.count, 0);
+  const coming = list.filter(r => r.status !== 'no');
+  const declined = list.length - coming.length;
+  const total = coming.reduce((s, r) => s + r.count, 0);
   const [query, setQuery] = useState('');
   const twins = useMemo(() => probableDuplicates(list), [list]);
   const q = searchKey(query);
@@ -279,7 +254,8 @@ export function RsvpTable({ list, slug, onDelete }: { list: Rsvp[]; slug: string
     <>
       <div className="flex flex-wrap items-center gap-3">
         <p className="text-sm font-bold flex items-center gap-1.5">
-          <Users className="w-4 h-4" /> {fa(list.filter(r => !r.walkIn).length)} پاسخ، {fa(total)} نفر
+          <Users className="w-4 h-4" /> {fa(coming.filter(r => !r.walkIn).length)} می‌آیند، {fa(total)} نفر
+          {declined > 0 && <span className="text-rose-700">، {fa(declined)} نمی‌آیند</span>}
           {list.some(r => r.checkedInAt) && <span className="text-emerald-700">، {fa(list.filter(r => r.checkedInAt).length)} حاضر در غرفه</span>}
         </p>
         <span className="flex-1" />
@@ -288,8 +264,8 @@ export function RsvpTable({ list, slug, onDelete }: { list: Rsvp[]; slug: string
             downloadFile(
               `rsvp-${slug || 'invitation'}.csv`,
               toCsv([
-                ['نام', 'تلفن', 'شرکت/سازمان', 'روز حضور', 'تعداد', 'لینک شخصی', 'زبان', 'کارشناس', 'کانال', 'لینک (اعتبار)', 'آخرین لینک', 'ارجاع', 'UTM', 'زمان ثبت', 'کد بلیت', 'حضور در غرفه', 'ثبت توسط', 'دفعات مراجعه', 'بدون اعلام قبلی'],
-                ...list.map(r => [r.name, r.phone, r.org, r.day ? dayFa(r.day) : '', r.count, r.guest, r.lang, r.repName ?? '', r.channel ? channelLabel(r.channel) : '', r.link ?? '', r.via ?? '', r.referral ? 'بله' : '', r.utm ?? '', when(r.at), r.ticket ?? '', r.checkedInAt ? when(r.checkedInAt) : '', r.checkedInBy ?? '', r.visits ?? 0, r.walkIn ? 'بله' : '']),
+                ['نام', 'تلفن', 'شرکت/سازمان', 'پاسخ', 'روز حضور', 'تعداد', 'لینک شخصی', 'زبان', 'کارشناس', 'کانال', 'لینک (اعتبار)', 'آخرین لینک', 'ارجاع', 'UTM', 'زمان ثبت', 'کد بلیت', 'حضور در غرفه', 'ثبت توسط', 'دفعات مراجعه', 'بدون اعلام قبلی'],
+                ...list.map(r => [r.name, r.phone, r.org, r.status === 'no' ? 'نمی‌آید' : 'می‌آید', r.day ? dayFa(r.day) : '', r.count, r.guest, r.lang, r.repName ?? '', r.channel ? channelLabel(r.channel) : '', r.link ?? '', r.via ?? '', r.referral ? 'بله' : '', r.utm ?? '', when(r.at), r.ticket ?? '', r.checkedInAt ? when(r.checkedInAt) : '', r.checkedInBy ?? '', r.visits ?? 0, r.walkIn ? 'بله' : '']),
               ]),
             )
           }
@@ -325,7 +301,7 @@ export function RsvpTable({ list, slug, onDelete }: { list: Rsvp[]; slug: string
                   {r.phone}
                 </td>
                 <td className="p-2 text-xs">
-                  {dayFa(r.day)}
+                  {r.status === 'no' ? <span className="font-bold text-rose-700">نمی‌آید</span> : dayFa(r.day)}
                   {r.checkedInAt && <p className="text-emerald-700 font-bold">✓ غرفه {new Date(r.checkedInAt).toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' })}</p>}
                   {r.walkIn && <p className="text-slate-500">بدون اعلام قبلی</p>}
                 </td>

@@ -219,6 +219,7 @@ const ACCEPT: Record<UploadKind, string> = {
   video: 'video/mp4,video/webm,video/quicktime,.mov,.m4v',
   audio: 'audio/mpeg,audio/mp4,audio/ogg,audio/aac,audio/wav,.mp3,.m4a',
   font: '.woff2,.woff,.ttf,.otf',
+  doc: '.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.ai,.psd,.eps',
 };
 
 const PHASE_LABEL: Record<UploadPhase, string> = {
@@ -237,7 +238,7 @@ export function UploadButton({
   trim,
 }: {
   kind: UploadKind;
-  onUploaded: (r: UploadResult) => void;
+  onUploaded: (r: UploadResult & { name: string }) => void;
   label?: string;
   compact?: boolean;
   maxImageDim?: number;
@@ -259,7 +260,7 @@ export function UploadButton({
     try {
       const r = await uploadFile(file, kind, { onProgress: setProgress, onPhase: setPhase, maxImageDim, trim });
       if (r.note) setNote(r.note);
-      onUploaded(r);
+      onUploaded({ ...r, name: file.name });
     } catch (e) {
       setError((e as Error).message);
     } finally {
