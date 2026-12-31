@@ -23,6 +23,11 @@ interface QueueEntry extends NotifyLogEntry {
 const PER_INVITATION_HOURLY = 60;
 const RETRY_DELAYS = [10_000, 60_000, 300_000];
 const LOG_MAX = 200;
+/** Messages to the guest list: logged apart, so a campaign can't push the notifications out of the log. */
+export const BULK = 'bulk-';
+const isBulk = (e: { id: string }) => e.id.startsWith(BULK);
+/** Messages claimed at a time. Claims expire, so nobody may claim more than can be sent meanwhile. */
+const BATCH = 3;
 /** A message that couldn't be sent for this long is given up. */
 const MAX_AGE_MS = 6 * 3_600_000;
 const SWEEP_MS = 60_000;
@@ -42,6 +47,8 @@ export function createSmsQueue(opts: {
   withLock: <T>(name: string, fn: () => Promise<T>) => Promise<T>;
   exists: (recordId: string) => Promise<boolean>;
   settings: () => Promise<SmsSettings>;
+  /** Final state of a bulk message (sent, or given up) */
+  onBulkResult?: (recordId: string, logId: string, ok: boolean, detail: string) => Promise<unknown>;
 }) {
   const fileOf = (id: string) => path.join(opts.dir, `${id}.json`);
   const readLog = async (id: string): Promise<QueueEntry[]> => {
@@ -55,7 +62,8 @@ export function createSmsQueue(opts: {
       if (!(await opts.exists(id))) return; // invitation deleted meanwhile
       const list = fn(await readLog(id));
       // Trim the log, but never a message that is still waiting to be sent.
-      await writeJson(fileOf(id), list.filter((e, i) => i < LOG_MAX || e.status === 'pending'), { sync: false });
+      const seen = { bulk: 0, other: 0 };
+      await writeJson(fileOf(id), list.filter(e => ++seen[isBulk(e) ? 'bulk' : 'other'] <= LOG_MAX || e.status === 'pending'), { sync: false });
     });
   }
 
@@ -104,6 +112,7 @@ export function createSmsQueue(opts: {
     }
     await updateLog(id, list => list.map(e => (e.id === entry.id ? next : e)));
     if (next.nextAt) schedule(id, next.nextAt);
+    else if (isBulk(next)) await opts.onBulkResult?.(id, next.id, next.status === 'sent', next.detail);
   }
 
   function schedule(id: string, at: number) {
@@ -121,31 +130,64 @@ export function createSmsQueue(opts: {
     timers.set(id, { at, timer });
   }
 
-  /** Send everything of an invitation that is due. */
+  const pumping = new Map<string, number>();
+
+  /** Send everything of an invitation that is due, a few messages at a time. */
   async function pump(id: string) {
+    pumping.set(id, (pumping.get(id) ?? 0) + 1);
+    try {
+      while (await pumpBatch(id));
+    } finally {
+      const n = pumping.get(id)! - 1;
+      if (n) pumping.set(id, n);
+      else pumping.delete(id);
+    }
+  }
+
+  /** Returns whether there may be more to send right now. */
+  async function pumpBatch(id: string): Promise<boolean> {
     const now = Date.now();
     const due: QueueEntry[] = [];
+    const expired: QueueEntry[] = [];
     let later = Infinity;
-    if (!(await readLog(id)).some(e => e.status === 'pending')) return;
-    await updateLog(id, list =>
-      list.map(e => {
-        if (e.status !== 'pending') return e;
+    if (!(await readLog(id)).some(e => e.status === 'pending')) return false;
+    await updateLog(id, list => {
+      // Notifications first: they shouldn't wait for a campaign to finish.
+      const order = [...list].sort((a, b) => Number(isBulk(a)) - Number(isBulk(b)));
+      const changed = new Map<string, QueueEntry>();
+      for (const e of order) {
+        if (e.status !== 'pending') continue;
         const wait = Math.max(e.nextAt ?? 0, e.claimedUntil ?? 0);
         if (wait > now) {
           later = Math.min(later, wait);
-          return e;
+          continue;
         }
         if (now > (e.expiresAt ?? Date.parse(e.at) + MAX_AGE_MS)) {
           const { left: _l, nextAt: _n, claimedUntil: _c, ...rest } = e;
-          return { ...rest, status: 'failed' as const, detail: `مهلت ارسال گذشت. ${e.detail}`.trim() };
+          const failed = { ...rest, status: 'failed' as const, detail: `مهلت ارسال گذشت. ${e.detail}`.trim() };
+          expired.push(failed);
+          changed.set(e.id, failed);
+        } else if (due.length < BATCH) {
+          const claimed = { ...e, claimedUntil: now + 60_000 + (e.left ?? e.to).length * 16_000 };
+          due.push(claimed);
+          changed.set(e.id, claimed);
         }
-        const claimed = { ...e, claimedUntil: now + 60_000 + (e.left ?? e.to).length * 16_000 };
-        due.push(claimed);
-        return claimed;
-      }),
-    );
-    for (const e of due) await attempt(id, e);
+      }
+      return list.map(e => changed.get(e.id) ?? e);
+    });
+    for (const e of expired) if (isBulk(e)) await opts.onBulkResult?.(id, e.id, false, e.detail);
+    await Promise.all(due.map(e => attempt(id, e)));
     if (later !== Infinity) schedule(id, later);
+    return due.length === BATCH;
+  }
+
+  /** Put many messages (one recipient each) in the queue at once; they are sent in the background. */
+  async function queueBulk(recordId: string, items: { logId: string; to: string; message: string }[]) {
+    if (!items.length) return;
+    const at = new Date().toISOString();
+    const entries: QueueEntry[] = items.map(i => ({ id: i.logId, at, to: [i.to], message: i.message, status: 'pending', attempts: 0, detail: '' }));
+    await updateLog(recordId, list => [...entries, ...list]);
+    pump(recordId).catch(e => console.error('[sms]', e));
   }
 
   /** Log + send one SMS (checks panel, recipients and the hourly cap). */
@@ -154,7 +196,7 @@ export function createSmsQueue(opts: {
     const entry: QueueEntry = { id: logId, at: new Date().toISOString(), to: [...to], message, status: 'pending', attempts: 0, detail: '', ...(expiresAt ? { expiresAt } : {}) };
     const skip = (detail: string): QueueEntry => ({ ...entry, status: 'skipped', detail });
     await updateLog(recordId, list => {
-      const lastHour = list.filter(e => e.status !== 'skipped' && Date.now() - Date.parse(e.at) < 3_600_000).length;
+      const lastHour = list.filter(e => !isBulk(e) && e.status !== 'skipped' && Date.now() - Date.parse(e.at) < 3_600_000).length;
       const item =
         settings.provider === 'none' ? skip('پنل پیامک در تنظیمات سامانه تنظیم نشده است.')
         : !to.size ? skip(noRecipientReason)
@@ -168,7 +210,7 @@ export function createSmsQueue(opts: {
   /** Pick up messages left behind by a restart or by a process that died. */
   async function sweep() {
     for (const f of await fs.readdir(opts.dir)) {
-      if (!f.endsWith('.json')) continue;
+      if (!f.endsWith('.json') || pumping.has(f.slice(0, -5))) continue;
       const st = await fs.stat(path.join(opts.dir, f)).catch(() => null);
       if (st && Date.now() - st.mtimeMs < 2 * MAX_AGE_MS) await pump(f.slice(0, -5)).catch(e => console.error('[sms]', e));
     }
@@ -179,5 +221,5 @@ export function createSmsQueue(opts: {
     setInterval(() => sweep().catch(e => console.error('[sms]', e)), SWEEP_MS).unref();
   }
 
-  return { queue, readLog, sentToday, sendWithinCap, start, fileOf };
+  return { queue, queueBulk, readLog, sentToday, sendWithinCap, start, fileOf };
 }

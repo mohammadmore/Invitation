@@ -84,7 +84,7 @@ export default function NotifySection({ recordId, rsvpEnabled, trackingHint }: {
           )}
           {!rsvpEnabled && (
             <p className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3 flex gap-2">
-              <TriangleAlert className="w-4 h-4 shrink-0 mt-0.5" /> فرم اعلام حضور (بالای همین صفحه) خاموش است؛ بدون آن اعلانی ایجاد نمی‌شود.
+              <TriangleAlert className="w-4 h-4 shrink-0 mt-0.5" /> فرم اعلام حضور (مرحله «فرم حضور و پایان») خاموش است؛ بدون آن اعلانی ایجاد نمی‌شود.
             </p>
           )}
 

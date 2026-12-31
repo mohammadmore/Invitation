@@ -102,6 +102,12 @@ blockquote{margin:0 0 12px;background:var(--soft);padding:12px 16px;border-radiu
 <label><input type="checkbox" id="f6"><span>دعوتنامه آزمایشی را حذف کنید. نصب کامل شد.</span></label>
 </section>
 <section>
+<h2>مرحله ۷: راه‌اندازی استودیو</h2>
+<label><input type="checkbox" id="g1"><span>در صفحه اصلی روی <b>اعضا</b> بزنید و برای هر همکار یک حساب بسازید. رمز اصلی را فقط پیش مدیر نگه دارید.</span></label>
+<label><input type="checkbox" id="g2"><span>در <b>تنظیمات سامانه</b>، بخش «کار با کارفرما»، شماره‌ای را که باید از نظر کارفرما باخبر شود وارد کنید.<small>پیامک فقط وقتی می‌رود که پنل پیامک هم تنظیم شده باشد. بدون آن، خبرها در صفحه اصلی دیده می‌شوند.</small></span></label>
+<label><input type="checkbox" id="g3"><span>اگر می‌خواهید یادآوری و تشکر خودکار برای مهمان‌ها برود: در cPanel روی <b>Cron Jobs</b> بزنید، در کادر <b>Minute</b> بنویسید <code dir="ltr">*/10</code> و در چهار کادر بعدی (Hour، Day، Month، Weekday) فقط <code>*</code>، در کادر Command این خط را بگذارید و <b>Add New Cron Job</b> را بزنید:<br><code dir="ltr">curl -s https://studio.asvashop.com/in/api/meta &gt;/dev/null</code><small>هاست، برنامه بی‌بازدید را خاموش می‌کند. این خط بیدارش نگه می‌دارد تا پیام‌ها سر وقت بروند.</small></span></label>
+</section>
+<section>
 <h2>پشتیبان‌گیری هفتگی</h2>
 <p>همه اطلاعات شما در یک پوشه است: <code>expo-invite-data</code></p>
 <ol>
@@ -119,6 +125,7 @@ blockquote{margin:0 0 12px;background:var(--soft);padding:12px 16px;border-radiu
 <li>اگر نام دیگری است، بعد از Extract محتوای پوشه <code>expo-invite-app</code> را به همان پوشه منتقل و جایگزین کنید.</li>
 <li>به متغیرهای قبلی دست نزنید؛ مثل قبل کار می‌کنند و رمز مدیر هم همان می‌ماند.</li>
 <li>در Setup Node.js App دکمه <b>Restart</b> را بزنید و در «وضعیت نصب» تاریخ نسخه را ببینید.</li>
+<li>دعوتنامه‌ها، پاسخ‌ها و لینک‌های قبلی همان‌طور می‌مانند. برای امکانات تازه، «مرحله ۷» را انجام دهید.</li>
 <li>روی گوشی متصدی‌های غرفه، صفحه ثبت حضور را یک بار با اینترنت باز کنید.</li>
 </ol>
 </section>
@@ -132,6 +139,7 @@ blockquote{margin:0 0 12px;background:var(--soft);padding:12px 16px;border-radiu
 <details><summary>رمز مدیر را فراموش کرده‌ام</summary><p>فایل <code>admin-password.txt</code> را دوباره ببینید (مرحله ۵).</p></details>
 <details><summary>پیام «تلاش‌های ناموفق زیاد بود» یا «تعداد درخواست‌ها زیاد است»</summary><p>۱۵ دقیقه صبر کنید یا Restart بزنید. اگر برای همه تکرار شد، «پیام ۲» را بفرستید.</p></details>
 <details><summary>آپلود ویدئو قطع می‌شود یا خطای 413 می‌دهد</summary><p>ویدئو را زیر ۲۰ مگابایت بگیرید یا «پیام ۴» را بفرستید. اگر ویدئوی MOV آیفون پذیرفته نمی‌شود، آن را به MP4 تبدیل کنید.</p></details>
+<details><summary>پیامک یادآوری یا تشکر دیر می‌رسد یا نمی‌رسد</summary><p>Cron Job مرحله ۷ را بررسی کنید. پیام‌ها فقط بین ساعت ۸ تا ۲۲ می‌روند. در برگه «پیامک‌ها»ی همان دعوتنامه، گزارش ارسال‌ها علت خطا را نشان می‌دهد.</p></details>
 <details><summary>دوربین ثبت حضور باز نمی‌شود</summary><p>آدرس باید با <code>https://</code> شروع شود (مرحله ۲) و در مرورگر گوشی اجازه دوربین داده شده باشد.</p></details>
 <details><summary>«سلامت فایل‌های اطلاعات» فایل آسیب‌دیده نشان می‌دهد</summary><p>همان فایل را از آخرین پشتیبان در جای خودش برگردانید. برنامه فایل آسیب‌دیده را پاک نمی‌کند.</p></details>
 </section>

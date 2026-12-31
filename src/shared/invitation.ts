@@ -6,6 +6,28 @@
 
 import { isRealDate, toLatinDigits } from './text';
 
+/** Arrangement of the guest page (same content, different look). */
+export const LAYOUTS = [
+  { id: 'classic', label: 'کلاسیک', hint: 'سه صفحه پشت سر هم با کارت روشن' },
+  { id: 'formal', label: 'رسمی', hint: 'کارت کاغذی با قاب دوخطی' },
+  { id: 'story', label: 'استوری', hint: 'تصویر تمام‌صفحه و متن در پایین' },
+  { id: 'scroll', label: 'یک‌صفحه‌ای', hint: 'همه بخش‌ها زیر هم در یک صفحه' },
+  { id: 'night', label: 'شب', hint: 'یک‌صفحه‌ای با کارت شیشه‌ای تیره' },
+] as const;
+export type LayoutId = (typeof LAYOUTS)[number]['id'];
+
+/** What guests see once the event is over. */
+export interface AfterEvent {
+  enabled: boolean;
+  title: string;
+  message: string;
+  /** Catalogue: an uploaded file, or a link */
+  catalogFile: string;
+  catalogUrl: string;
+  /** Ask for a rating and a comment */
+  survey: boolean;
+}
+
 export interface InvitationConfig {
   /** Public link id: <base>/<slug> */
   slug: string;
@@ -75,6 +97,8 @@ export interface InvitationConfig {
     music: string;
     musicVolume: number;
   };
+  layout: LayoutId;
+  after: AfterEvent;
   footer: {
     show: boolean;
     text: string;
@@ -234,6 +258,8 @@ export function blankInvitation(): InvitationConfig {
     rsvp: { enabled: false, askPhone: true, askCompany: true, note: 'اطلاعات شما فقط برای هماهنگی دیدار در غرفه استفاده می‌شود.' },
     theme: { primary: '#1E3A8A', accent: '#0EA5E9', background: '#0f172a', font: 'Vazirmatn', customFontUrl: '' },
     media: { video: '', videoPoster: '', videoOpacity: 75, music: '', musicVolume: 50 },
+    layout: 'classic',
+    after: { enabled: false, title: 'از حضور شما سپاسگزاریم', message: '', catalogFile: '', catalogUrl: '', survey: true },
     footer: { ...DEFAULT_FOOTER },
     hidden: {},
   };
@@ -269,7 +295,7 @@ export function fillPlaceholders(text: string, c: InvitationConfig, guest = '', 
 }
 
 /** Turn literal names back into placeholders (used when copying an invitation). */
-function toPlaceholders(text: string, company: string, event: string): string {
+export function toPlaceholders(text: string, company: string, event: string): string {
   // Whole names only: a company called "آب" must not change the word "آبان". (The pattern is
   // built at run time because older Safari versions can't even parse a lookbehind literal.)
   const whole = (name: string) => new RegExp(`(?<![\\p{L}\\p{M}\\p{N}\\u200c])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{M}\\p{N}\\u200c])`, 'gu');
@@ -379,6 +405,8 @@ export function copyInvitation(src: InvitationConfig, mode: CopyMode): Invitatio
     c.contact = { ...blank.contact };
     c.theme = { ...blank.theme };
     c.media = { ...blank.media };
+    c.layout = blank.layout;
+    c.after = { ...blank.after };
     c.event = { ...c.event, booth: '', boothMapUrl: '' };
     c.en = { ...c.en, companyName: '', tagline: '', booth: '' };
     for (const [k, v] of Object.entries(src.hidden) as [ItemKey, boolean][]) if (v && EVENT_ITEMS.includes(k) && k !== 'booth' && k !== 'boothMap') hidden[k] = true;
@@ -487,7 +515,7 @@ export const isMissing = (c: InvitationConfig, key: ItemKey) => isShown(c, key) 
 // ---------- validation / sanitising (shared by client and server) ----------
 
 export const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])$/;
-export const RESERVED_SLUGS = new Set(['api', 'uploads', 'assets', 'builder', 'preview', 'rep', 'settings', 'checkin', 't', 'en', 'fa', 'admin', 'new', 'edit', 'static', 'i', 'in', 'login', 'src', 'node_modules']);
+export const RESERVED_SLUGS = new Set(['api', 'uploads', 'assets', 'builder', 'preview', 'rep', 'settings', 'checkin', 'client', 'report', 'team', 't', 'en', 'fa', 'admin', 'new', 'edit', 'static', 'i', 'in', 'login', 'src', 'node_modules']);
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 /** Base-relative asset paths we serve ourselves: uploads/<file> or a top-level preset file. */
@@ -634,6 +662,15 @@ export function sanitizeInvitation(input: any): InvitationConfig {
       music: safeAsset(i.media?.music),
       musicVolume: num(i.media?.musicVolume, d.media.musicVolume, 0, 100),
     },
+    layout: LAYOUTS.some(l => l.id === i.layout) ? i.layout : d.layout,
+    after: {
+      enabled: i.after?.enabled === true,
+      title: str(i.after?.title, d.after.title, LIMITS.short),
+      message: str(i.after?.message, '', LIMITS.text * 2),
+      catalogFile: safeAsset(i.after?.catalogFile),
+      catalogUrl: str(i.after?.catalogUrl, '', LIMITS.url).trim(),
+      survey: i.after?.survey !== false,
+    },
     footer: {
       show: i.footer?.show !== false,
       text: str(i.footer?.text, '', LIMITS.short),
@@ -687,6 +724,7 @@ export function publicVersion(c: InvitationConfig): InvitationConfig {
         }
       : blankInvitation().en, // unfinished translation: not public yet
     media: { ...media, video: show('video', media.video), videoPoster: show('video', media.videoPoster), music: show('music', media.music) },
+    after: c.after.enabled ? { ...c.after, catalogUrl: safeUrl(c.after.catalogUrl) } : blankInvitation().after,
     footer: c.footer.show ? { ...c.footer, url: safeUrl(c.footer.url) } : { show: false, text: '', subText: '', url: '' },
   };
 }
@@ -700,13 +738,14 @@ export type IssueField =
   | 'event.mapUrl'
   | 'event.boothMapUrl'
   | 'footer.url'
+  | 'after.catalogUrl'
   | 'theme.font'
   | 'contact.email'
   | `item.${ItemKey}`
   | `en.${string}`;
 
 /** Wizard step numbers (shared so validation can point at the right step). */
-export const STEP = { basics: 0, brand: 1, media: 2, texts: 3, event: 4, english: 5, guests: 6, links: 7, publish: 8 } as const;
+export const STEP = { basics: 0, brand: 1, media: 2, texts: 3, event: 4, english: 5, guests: 6, links: 7, publish: 8, follow: 9 } as const;
 
 /** English fields that must be filled (when the item is shown) if the English version is on. */
 const EN_REQUIRED: { key: ItemKey | 'companyName' | 'title'; field: keyof EnglishTexts; label: string }[] = [
@@ -754,6 +793,7 @@ export function validateForPublish(c: InvitationConfig): Issue[] {
   if (isShown(c, 'mapUrl') && c.event.mapUrl && !safeUrl(c.event.mapUrl)) add('event.mapUrl', 4, 'لینک مسیریابی معتبر نیست.');
   if (isShown(c, 'boothMap') && c.event.boothMapUrl && !safeUrl(c.event.boothMapUrl)) add('event.boothMapUrl', 4, 'لینک نقشه غرفه معتبر نیست.');
   if (c.footer.show && c.footer.url && !safeUrl(c.footer.url)) add('footer.url', 3, 'لینک امضای پایین صفحه معتبر نیست.');
+  if (c.after.enabled && c.after.catalogUrl && !safeUrl(c.after.catalogUrl)) add('after.catalogUrl', STEP.guests, 'لینک کاتالوگ (پیام پس از رویداد) معتبر نیست.');
   if (c.theme.font === CUSTOM_FONT && !c.theme.customFontUrl) add('theme.font', 1, 'فایل فونت اختصاصی بارگذاری نشده است.');
   if (isShown(c, 'contact') && c.contact.email.trim() && !EMAIL_RE.test(c.contact.email.trim())) add('contact.email', 0, 'ایمیل شرکت معتبر نیست.');
 

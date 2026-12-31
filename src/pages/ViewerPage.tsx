@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import InvitationView from '../invitation/InvitationView';
-import { api, ApiError, trackEvent } from '../lib/api';
+import { api, ApiError, trackEvent, type Me } from '../lib/api';
 import { asset, inviteUrl, ticketUrl } from '../lib/paths';
 import { hideSplash } from '../lib/splash';
 import { local } from '../lib/storage';
 import { CUSTOM_FONT, type InvitationConfig } from '../shared/invitation';
-import { statKey, type PublicLinkInfo, type PublicTracking } from '../shared/tracking';
+import { randomToken, statKey, type PublicLinkInfo, type PublicTracking } from '../shared/tracking';
 
 const withTimeout = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<void>(r => window.setTimeout(r, ms))]);
 
@@ -19,7 +19,10 @@ function loadImage(src: string) {
 
 const params = new URLSearchParams(window.location.search);
 /** Personal link: ?to=Name (kept short and plain-text) */
-const guestName = (params.get('to') || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 80);
+const nameParam = (params.get('to') || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 80);
+/** Entry of the guest list: ?g=CODE. ?r=… is the key of an earlier answer (links in reminders). */
+const guestCode = params.get('g') || '';
+const rsvpKeyParam = params.get('r') || '';
 const initialLang = params.get('lang') === 'en' ? 'en' : 'fa';
 const viaShare = params.get('via') === 'share';
 const utmParam = [params.get('utm_source'), params.get('utm_campaign')]
@@ -48,6 +51,8 @@ export default function ViewerPage({ slug, code = '' }: { slug: string; code?: s
   const [ended, setEnded] = useState<boolean | undefined>();
   const [link, setLink] = useState<PublicLinkInfo | null>(null);
   const [tracking, setTracking] = useState<PublicTracking | null>(null);
+  const [me, setMe] = useState<Me | null>(null);
+  const guestName = me?.name && guestCode ? me.name : nameParam;
   const [error, setError] = useState<'notfound' | 'network' | null>(null);
   const [dims, setDims] = useState({ current: '', credited: '', utm: '' });
 
@@ -55,7 +60,7 @@ export default function ViewerPage({ slug, code = '' }: { slug: string; code?: s
     if (!config || !tracking) return;
     const d = resolveTracking(config.slug, tracking, link);
     setDims(d);
-    const send = (type: string) => trackEvent(config.slug, type, { link: d.current, utm: d.utm });
+    const send = (type: string) => trackEvent(config.slug, type, { link: d.current, utm: d.utm, ...(type === 'view' && guestCode ? { g: guestCode } : {}) });
     send('view');
     if (!local.get(`seen:${config.slug}`)) {
       local.set(`seen:${config.slug}`, '1');
@@ -65,13 +70,16 @@ export default function ViewerPage({ slug, code = '' }: { slug: string; code?: s
       local.set(`seen:${config.slug}:${d.current}`, '1');
       send('linkUnique'); // unique visitors of this particular link
     }
-    if (guestName) send('personal');
+    if (nameParam || guestCode) send('personal');
   }, [config, tracking, link]);
 
   useEffect(() => {
     api
-      .get(slug, code)
+      .get(slug, code, { g: guestCode, r: rsvpKeyParam || local.get(`rsvp-token:${slug}`) || local.get(`ticket:${slug}`) || '' })
       .then(r => {
+        setMe(r.me);
+        // The answer given on this device was deleted by the organiser: it can be given again.
+        if (!r.me && !guestCode && !rsvpKeyParam && local.get(`rsvp-token:${slug}`)) ['rsvp-token', 'rsvp-done', 'ticket'].forEach(k => local.remove(`${k}:${slug}`));
         setLink(r.link);
         setTracking(r.tracking);
         setEnded(r.ended);
@@ -130,11 +138,25 @@ export default function ViewerPage({ slug, code = '' }: { slug: string; code?: s
       shareUrl={shareUrl}
       guestName={guestName}
       initialLang={initialLang}
+      me={me}
       link={link}
       repCard={tracking?.repCard ?? true}
       showCompanyContact={tracking?.showCompanyContact ?? true}
       onEvent={type => trackEvent(config.slug, type, { link: dims.current, utm: dims.utm })}
-      onRsvp={async data => (await api.rsvp(config.slug, { ...data, link: dims.credited, via: dims.current, utm: dims.utm })).ticket}
+      onRsvp={async data => {
+        const res = await api.rsvp(config.slug, { ...data, g: guestCode, link: dims.credited, via: dims.current, utm: dims.utm });
+        const token = guestCode || res.key;
+        if (res.key) local.set(`rsvp-token:${config.slug}`, res.key);
+        if (token) setMe({ name: data.name, token, answer: { attending: data.attending, day: data.day, count: data.count, ticket: res.ticket, visited: false } });
+        return res;
+      }}
+      onChangeAnswer={me ? ({ attending, day, count }) => api.changeAnswer(config.slug, me.token, { attending, day, count }) : undefined}
+      onSurvey={async data => {
+        const key = `survey-id:${config.slug}`;
+        const rid = local.get(key) || randomToken();
+        local.set(key, rid);
+        await api.survey(config.slug, me?.token ?? '', { ...data, rid });
+      }}
       ticketUrlOf={code => ticketUrl(config.slug, code)}
     />
   );
